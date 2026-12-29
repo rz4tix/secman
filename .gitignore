@@ -1,0 +1,47 @@
+# ── Binaries ──
+secman
+secman.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# ── Go ──
+vendor/
+go.work
+
+# ── Node / Frontend ──
+web/node_modules/
+web/dist/
+web/.vite/
+
+# ── Environment ──
+.env
+.env.local
+.env.production
+
+# ── IDE / OS ──
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Docker ──
+docker-compose.override.yml
+
+# ── Data ──
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+
+# ── Runtime Artifacts ──
+*.log
+/tmp/
+

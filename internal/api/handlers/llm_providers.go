@@ -1,0 +1,423 @@
+package handlers
+
+import (
+	"bytes"
+	"crypto/tls"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/rz4tix/secman/internal/api/response"
+	"github.com/rz4tix/secman/internal/database"
+	"github.com/rz4tix/secman/internal/models"
+)
+
+// LLMProviderHandler handles CRUD for LLM providers.
+type LLMProviderHandler struct {
+	db        *database.DB
+	verifyTLS bool
+}
+
+// NewLLMProviderHandler creates a new LLMProviderHandler.
+func NewLLMProviderHandler(db *database.DB, verifyTLS bool) *LLMProviderHandler {
+	return &LLMProviderHandler{db: db, verifyTLS: verifyTLS}
+}
+
+// List returns all LLM providers (without API keys).
+func (h *LLMProviderHandler) List(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.db.Query(h.p("SELECT id, name, endpoint, model, timeout, enabled, created_at, updated_at FROM llm_providers ORDER BY name"))
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to query providers")
+		return
+	}
+	defer rows.Close()
+
+	providers := []models.LLMProvider{}
+	for rows.Next() {
+		var p models.LLMProvider
+		if err := rows.Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			response.WriteError(w, http.StatusInternalServerError, "failed to scan provider")
+			return
+		}
+		providers = append(providers, p)
+	}
+
+	response.WriteJSON(w, http.StatusOK, providers)
+}
+
+// Get returns a single LLM provider by ID (without API key).
+func (h *LLMProviderHandler) Get(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil {
+		response.WriteError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	var p models.LLMProvider
+	err = h.db.QueryRow(
+		h.p("SELECT id, name, endpoint, model, timeout, enabled, created_at, updated_at FROM llm_providers WHERE id = ?"),
+		id,
+	).Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	if err == sql.ErrNoRows {
+		response.WriteError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to query provider")
+		return
+	}
+
+	response.WriteJSON(w, http.StatusOK, p)
+}
+
+// Create inserts a new LLM provider.
+func (h *LLMProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Name     string `json:"name"`
+		Endpoint string `json:"endpoint"`
+		Model    string `json:"model"`
+		APIKey   string `json:"api_key"`
+		Timeout  *int   `json:"timeout"`
+		Enabled  *bool  `json:"enabled"`
+	}
+
+	if err := response.DecodeJSON(r, &input); err != nil {
+		response.WriteError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if input.Name == "" || input.Endpoint == "" {
+		response.WriteError(w, http.StatusBadRequest, "name and endpoint are required")
+		return
+	}
+
+	timeout := 30
+	if input.Timeout != nil {
+		timeout = *input.Timeout
+	}
+	enabled := false
+	if input.Enabled != nil {
+		enabled = *input.Enabled
+	}
+
+	now := time.Now()
+	var p models.LLMProvider
+
+	if h.db.Type == "postgres" {
+		err := h.db.QueryRow(
+			"INSERT INTO llm_providers (name, endpoint, model, api_key, timeout, enabled, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, name, endpoint, model, timeout, enabled, created_at, updated_at",
+			input.Name, input.Endpoint, input.Model, input.APIKey, timeout, enabled, now, now,
+		).Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+		if err != nil {
+			response.WriteError(w, http.StatusConflict, "failed to create provider: "+err.Error())
+			return
+		}
+	} else {
+		res, err := h.db.Exec(
+			"INSERT INTO llm_providers (name, endpoint, model, api_key, timeout, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			input.Name, input.Endpoint, input.Model, input.APIKey, timeout, enabled, now, now,
+		)
+		if err != nil {
+			response.WriteError(w, http.StatusConflict, "failed to create provider: "+err.Error())
+			return
+		}
+		id, _ := res.LastInsertId()
+		p.ID = id
+		p.Name = input.Name
+		p.Endpoint = input.Endpoint
+		p.Model = input.Model
+		p.Timeout = timeout
+		p.Enabled = enabled
+		p.CreatedAt = now
+		p.UpdatedAt = now
+	}
+
+	response.WriteJSON(w, http.StatusCreated, p)
+}
+
+// Update modifies an existing LLM provider.
+func (h *LLMProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil {
+		response.WriteError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	var input struct {
+		Name     string `json:"name"`
+		Endpoint string `json:"endpoint"`
+		Model    string `json:"model"`
+		APIKey   string `json:"api_key,omitempty"`
+		Timeout  *int   `json:"timeout"`
+		Enabled  *bool  `json:"enabled"`
+	}
+
+	if err := response.DecodeJSON(r, &input); err != nil {
+		response.WriteError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if input.Name == "" || input.Endpoint == "" {
+		response.WriteError(w, http.StatusBadRequest, "name and endpoint are required")
+		return
+	}
+
+	var current models.LLMProvider
+	err = h.db.QueryRow(
+		h.p("SELECT id, name, endpoint, model, api_key, timeout, enabled FROM llm_providers WHERE id = ?"),
+		id,
+	).Scan(&current.ID, &current.Name, &current.Endpoint, &current.Model, &current.APIKey, &current.Timeout, &current.Enabled)
+	if err == sql.ErrNoRows {
+		response.WriteError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to query provider")
+		return
+	}
+
+	apiKey := current.APIKey
+	if input.APIKey != "" {
+		apiKey = input.APIKey
+	}
+	timeout := current.Timeout
+	if input.Timeout != nil {
+		timeout = *input.Timeout
+	}
+	enabled := current.Enabled
+	if input.Enabled != nil {
+		enabled = *input.Enabled
+	}
+
+	now := time.Now()
+	_, err = h.db.Exec(
+		h.p("UPDATE llm_providers SET name=?, endpoint=?, model=?, api_key=?, timeout=?, enabled=?, updated_at=? WHERE id=?"),
+		input.Name, input.Endpoint, input.Model, apiKey, timeout, enabled, now, id,
+	)
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to update provider")
+		return
+	}
+
+	p := models.LLMProvider{
+		ID:        id,
+		Name:      input.Name,
+		Endpoint:  input.Endpoint,
+		Model:     input.Model,
+		Timeout:   timeout,
+		Enabled:   enabled,
+		UpdatedAt: now,
+	}
+	response.WriteJSON(w, http.StatusOK, p)
+}
+
+// Delete removes an LLM provider.
+func (h *LLMProviderHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil {
+		response.WriteError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	res, err := h.db.Exec(h.p("DELETE FROM llm_providers WHERE id = ?"), id)
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to delete provider")
+		return
+	}
+
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		response.WriteError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+
+	response.WriteJSON(w, http.StatusOK, map[string]string{"message": "deleted successfully"})
+}
+
+// GenerateSummary handles POST /api/v1/projects/{id}/llm-summary
+// Calls the configured LLM provider with project dependency data to generate a summary.
+func (h *LLMProviderHandler) GenerateSummary(w http.ResponseWriter, r *http.Request) {
+	projectIDStr := chi.URLParam(r, "id")
+	projectID, err := strconv.ParseInt(projectIDStr, 10, 64)
+	if err != nil {
+		response.WriteError(w, http.StatusBadRequest, "invalid project ID")
+		return
+	}
+
+	// Verify project exists
+	var projectName string
+	err = h.db.QueryRow(h.p("SELECT name FROM gitlab_projects WHERE id = ?"), projectID).Scan(&projectName)
+	if err == sql.ErrNoRows {
+		response.WriteError(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to query project")
+		return
+	}
+
+	// Get the enabled LLM provider
+	var provider models.LLMProvider
+	err = h.db.QueryRow(
+		h.p("SELECT id, name, endpoint, model, api_key, timeout, enabled FROM llm_providers WHERE enabled = ? ORDER BY created_at DESC LIMIT 1"),
+		true,
+	).Scan(&provider.ID, &provider.Name, &provider.Endpoint, &provider.Model, &provider.APIKey, &provider.Timeout, &provider.Enabled)
+	if err == sql.ErrNoRows {
+		response.WriteError(w, http.StatusNotFound, "no enabled LLM provider found — configure one in Settings")
+		return
+	}
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to query LLM provider")
+		return
+	}
+
+	// Fetch dependency findings for this project
+	rows, err := h.db.Query(h.p(
+		`SELECT dependency_name, dependency_type, version_specified, risk_level, risk_reason, is_malicious
+		 FROM dependency_findings WHERE project_id = ? ORDER BY risk_level DESC LIMIT 50`),
+		projectID,
+	)
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to query dependencies")
+		return
+	}
+	defer rows.Close()
+
+	type depEntry struct {
+		Name     string `json:"name"`
+		Type     string `json:"type"`
+		Version  string `json:"version"`
+		Risk     string `json:"risk"`
+		Reason   string `json:"reason"`
+		Malicious bool  `json:"malicious"`
+	}
+	var deps []depEntry
+	for rows.Next() {
+		var d depEntry
+		if err := rows.Scan(&d.Name, &d.Type, &d.Version, &d.Risk, &d.Reason, &d.Malicious); err != nil {
+			continue
+		}
+		deps = append(deps, d)
+	}
+
+	// Build the LLM prompt
+	prompt := fmt.Sprintf(`You are a supply-chain security analyst. Analyze the following external dependencies found in the project "%s" and provide a concise risk assessment summary.
+
+Focus on:
+1. Critical/High risk packages that need immediate attention
+2. Known malicious packages (supply-chain attacks)
+3. Packages that may be from personal/individual developer repos (potential ownership claims)
+4. Typosquatting or suspicious naming patterns
+5. Overall security posture and recommendations
+
+Dependencies found:
+`, projectName)
+
+	if len(deps) == 0 {
+		prompt += "No dependencies were found in this project.\n"
+	} else {
+		for _, d := range deps {
+			malicious := ""
+			if d.Malicious {
+				malicious = " ☠️ KNOWN MALICIOUS"
+			}
+			prompt += fmt.Sprintf("- %s (%s) v%s — Risk: %s%s\n  Reason: %s\n", d.Name, d.Type, d.Version, d.Risk, malicious, d.Reason)
+		}
+	}
+
+	prompt += `\n---\nProvide a brief, actionable summary in plain text (no markdown). Include the most critical findings and recommend specific actions.`
+
+	// Call the LLM provider with TLS configuration
+	timeout := time.Duration(provider.Timeout) * time.Second
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: !h.verifyTLS,
+		},
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+
+	requestBody := map[string]interface{}{
+		"model": provider.Model,
+		"messages": []map[string]string{
+			{"role": "user", "content": prompt},
+		},
+		"temperature": 0.3,
+		"max_tokens":  1024,
+	}
+
+	bodyBytes, _ := json.Marshal(requestBody)
+	req, err := http.NewRequest("POST", provider.Endpoint+"/v1/chat/completions", bytes.NewReader(bodyBytes))
+	if err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to create LLM request")
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if provider.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+provider.APIKey)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		response.WriteError(w, http.StatusFailedDependency, "failed to reach LLM provider: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		respBody, _ := io.ReadAll(resp.Body)
+		response.WriteError(w, http.StatusFailedDependency, fmt.Sprintf("LLM provider returned status %d: %s", resp.StatusCode, string(respBody)))
+		return
+	}
+
+	var llmResponse struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&llmResponse); err != nil {
+		response.WriteError(w, http.StatusInternalServerError, "failed to parse LLM response")
+		return
+	}
+
+	if len(llmResponse.Choices) == 0 {
+		response.WriteError(w, http.StatusInternalServerError, "LLM returned no choices")
+		return
+	}
+
+	summary := llmResponse.Choices[0].Message.Content
+
+	response.WriteJSON(w, http.StatusOK, map[string]interface{}{
+		"summary":   summary,
+		"project":   projectName,
+		"dep_count": len(deps),
+	})
+}
+// p converts SQLite placeholder to PostgreSQL placeholder.
+func (h *LLMProviderHandler) p(query string) string {
+	if h.db.Type != "postgres" {
+		return query
+	}
+	var result string
+	n := 0
+	for _, c := range query {
+		if c == '?' {
+			n++
+			result += fmt.Sprintf("$%d", n)
+		} else {
+			result += string(c)
+		}
+	}
+	return result
+}
+
