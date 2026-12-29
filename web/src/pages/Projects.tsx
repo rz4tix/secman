@@ -37,7 +37,7 @@ const statusBadge = (status: string) => {
 export default function Projects() {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<Project[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [_loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState<Set<number>>(new Set());
   const [syncing, setSyncing] = useState(false);
   const [scanningAll, setScanningAll] = useState(false);
@@ -174,7 +174,7 @@ export default function Projects() {
             {scanningAll ? '⟳ Scanning All...' : '🔍 Scan All'}
           </button>
 
-          <button className="btn-secondary" onClick={load}>↻ Refresh</button>
+          <button className="btn-secondary" onClick={() => load()}>↻ Refresh</button>
         </div>
       </div>
 

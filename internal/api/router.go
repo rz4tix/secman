@@ -16,7 +16,7 @@ chimw "github.com/go-chi/chi/v5/middleware"
 
 // NewRouter creates and configures the Chi router with all routes and middleware.
 func NewRouter(db *database.DB, authService *auth.Service, jwtManager *auth.JWTManager,
-scanWorker *scanner.Worker, frontendURL string, llmVerifyTLS bool) http.Handler {
+scanWorker *scanner.Worker, frontendURL string) http.Handler {
 r := chi.NewRouter()
 
 // Global middleware
@@ -41,7 +41,7 @@ healthHandler := handlers.NewHealthHandler()
 statsHandler := handlers.NewStatsHandler(db)
 authHandler := handlers.NewAuthHandler(authService)
 gitlabConnHandler := handlers.NewGitLabConnectionHandler(db)
-llmProviderHandler := handlers.NewLLMProviderHandler(db, llmVerifyTLS)
+llmProviderHandler := handlers.NewLLMProviderHandler(db)
 scanHandler := handlers.NewScanHandler(db)
     userHandler := handlers.NewUserHandler(authService)
 

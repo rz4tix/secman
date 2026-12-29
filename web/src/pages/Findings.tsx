@@ -66,7 +66,7 @@ const ecosystemIcons: Record<string, string> = {
 export default function Findings() {
   const [findings, setFindings] = useState<Finding[]>([]);
   const [deps, setDeps] = useState<Dependency[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [_loading, setLoading] = useState(true);
   const [projectFilter, setProjectFilter] = useState<string>('');
   const [projects, setProjects] = useState<{ id: number; name: string }[]>([]);
   const [activeTab, setActiveTab] = useState<'findings' | 'dependencies'>('findings');
@@ -193,7 +193,7 @@ export default function Findings() {
             <option value="">All Projects</option>
             {projects.map((p) => (<option key={p.id} value={p.id}>{p.name}</option>))}
           </select>
-          <button className="btn-secondary" onClick={activeTab === 'findings' ? loadFindings : loadDependencies}>↻ Refresh</button>
+          <button className="btn-secondary" onClick={() => (activeTab === 'findings' ? loadFindings : loadDependencies)()}>↻ Refresh</button>
         </div>
       </div>
 

@@ -77,6 +77,10 @@ func (db *DB) RunMigrations() error {
 			name: "016_add_cancelled_status_and_is_empty",
 			sql:  addCancelledStatusAndIsEmpty(db.Type),
 		},
+		{
+			name: "017_add_verify_tls_to_llm_providers",
+			sql:  addVerifyTLSToLLMProviders(db.Type),
+		},
 	}
 
 	for _, m := range migrations {
@@ -352,4 +356,11 @@ func addCancelledStatusAndIsEmpty(dbType string) string {
 	return `
 		ALTER TABLE gitlab_projects ADD COLUMN is_empty INTEGER NOT NULL DEFAULT 0;
 	`
+}
+
+func addVerifyTLSToLLMProviders(dbType string) string {
+	if dbType == "postgres" {
+		return `ALTER TABLE llm_providers ADD COLUMN IF NOT EXISTS verify_tls BOOLEAN NOT NULL DEFAULT TRUE`
+	}
+	return `ALTER TABLE llm_providers ADD COLUMN verify_tls INTEGER NOT NULL DEFAULT 1`
 }

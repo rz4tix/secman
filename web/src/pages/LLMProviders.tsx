@@ -10,11 +10,12 @@ interface Provider {
   model: string;
   timeout: number;
   enabled: boolean;
+  verify_tls: boolean;
   created_at: string;
   updated_at: string;
 }
 
-const emptyForm = { name: '', endpoint: '', model: '', api_key: '', timeout: 30, enabled: false };
+const emptyForm = { name: '', endpoint: '', model: '', api_key: '', timeout: 30, enabled: false, verify_tls: true };
 
 export default function LLMProviders() {
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -45,7 +46,7 @@ export default function LLMProviders() {
 
   const openEdit = (p: Provider) => {
     setEditing(p);
-    setForm({ ...emptyForm, name: p.name, endpoint: p.endpoint, model: p.model, timeout: p.timeout, enabled: p.enabled });
+    setForm({ ...emptyForm, name: p.name, endpoint: p.endpoint, model: p.model, timeout: p.timeout, enabled: p.enabled, verify_tls: p.verify_tls });
     setShowModal(true);
   };
 
@@ -171,6 +172,12 @@ export default function LLMProviders() {
                   <label>
                     <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
                     Enable Provider
+                  </label>
+                </div>
+                <div className="field-checkbox" style={{ paddingTop: 24 }}>
+                  <label>
+                    <input type="checkbox" checked={form.verify_tls} onChange={(e) => setForm({ ...form, verify_tls: e.target.checked })} />
+                    Verify TLS
                   </label>
                 </div>
               </div>

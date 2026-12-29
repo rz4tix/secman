@@ -20,18 +20,17 @@ import (
 
 // LLMProviderHandler handles CRUD for LLM providers.
 type LLMProviderHandler struct {
-	db        *database.DB
-	verifyTLS bool
+	db *database.DB
 }
 
 // NewLLMProviderHandler creates a new LLMProviderHandler.
-func NewLLMProviderHandler(db *database.DB, verifyTLS bool) *LLMProviderHandler {
-	return &LLMProviderHandler{db: db, verifyTLS: verifyTLS}
+func NewLLMProviderHandler(db *database.DB) *LLMProviderHandler {
+	return &LLMProviderHandler{db: db}
 }
 
 // List returns all LLM providers (without API keys).
 func (h *LLMProviderHandler) List(w http.ResponseWriter, r *http.Request) {
-	rows, err := h.db.Query(h.p("SELECT id, name, endpoint, model, timeout, enabled, created_at, updated_at FROM llm_providers ORDER BY name"))
+	rows, err := h.db.Query(h.p("SELECT id, name, endpoint, model, timeout, enabled, verify_tls, created_at, updated_at FROM llm_providers ORDER BY name"))
 	if err != nil {
 		response.WriteError(w, http.StatusInternalServerError, "failed to query providers")
 		return
@@ -41,7 +40,7 @@ func (h *LLMProviderHandler) List(w http.ResponseWriter, r *http.Request) {
 	providers := []models.LLMProvider{}
 	for rows.Next() {
 		var p models.LLMProvider
-		if err := rows.Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.VerifyTLS, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			response.WriteError(w, http.StatusInternalServerError, "failed to scan provider")
 			return
 		}
@@ -61,9 +60,9 @@ func (h *LLMProviderHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 	var p models.LLMProvider
 	err = h.db.QueryRow(
-		h.p("SELECT id, name, endpoint, model, timeout, enabled, created_at, updated_at FROM llm_providers WHERE id = ?"),
+		h.p("SELECT id, name, endpoint, model, timeout, enabled, verify_tls, created_at, updated_at FROM llm_providers WHERE id = ?"),
 		id,
-	).Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	).Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.VerifyTLS, &p.CreatedAt, &p.UpdatedAt)
 	if err == sql.ErrNoRows {
 		response.WriteError(w, http.StatusNotFound, "provider not found")
 		return
@@ -79,12 +78,13 @@ func (h *LLMProviderHandler) Get(w http.ResponseWriter, r *http.Request) {
 // Create inserts a new LLM provider.
 func (h *LLMProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Name     string `json:"name"`
-		Endpoint string `json:"endpoint"`
-		Model    string `json:"model"`
-		APIKey   string `json:"api_key"`
-		Timeout  *int   `json:"timeout"`
-		Enabled  *bool  `json:"enabled"`
+		Name      string `json:"name"`
+		Endpoint  string `json:"endpoint"`
+		Model     string `json:"model"`
+		APIKey    string `json:"api_key"`
+		Timeout   *int   `json:"timeout"`
+		Enabled   *bool  `json:"enabled"`
+		VerifyTLS *bool  `json:"verify_tls"`
 	}
 
 	if err := response.DecodeJSON(r, &input); err != nil {
@@ -105,23 +105,27 @@ func (h *LLMProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if input.Enabled != nil {
 		enabled = *input.Enabled
 	}
+	verifyTLS := true
+	if input.VerifyTLS != nil {
+		verifyTLS = *input.VerifyTLS
+	}
 
 	now := time.Now()
 	var p models.LLMProvider
 
 	if h.db.Type == "postgres" {
 		err := h.db.QueryRow(
-			"INSERT INTO llm_providers (name, endpoint, model, api_key, timeout, enabled, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, name, endpoint, model, timeout, enabled, created_at, updated_at",
-			input.Name, input.Endpoint, input.Model, input.APIKey, timeout, enabled, now, now,
-		).Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+			"INSERT INTO llm_providers (name, endpoint, model, api_key, timeout, enabled, verify_tls, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, name, endpoint, model, timeout, enabled, verify_tls, created_at, updated_at",
+			input.Name, input.Endpoint, input.Model, input.APIKey, timeout, enabled, verifyTLS, now, now,
+		).Scan(&p.ID, &p.Name, &p.Endpoint, &p.Model, &p.Timeout, &p.Enabled, &p.VerifyTLS, &p.CreatedAt, &p.UpdatedAt)
 		if err != nil {
 			response.WriteError(w, http.StatusConflict, "failed to create provider: "+err.Error())
 			return
 		}
 	} else {
 		res, err := h.db.Exec(
-			"INSERT INTO llm_providers (name, endpoint, model, api_key, timeout, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			input.Name, input.Endpoint, input.Model, input.APIKey, timeout, enabled, now, now,
+			"INSERT INTO llm_providers (name, endpoint, model, api_key, timeout, enabled, verify_tls, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			input.Name, input.Endpoint, input.Model, input.APIKey, timeout, enabled, verifyTLS, now, now,
 		)
 		if err != nil {
 			response.WriteError(w, http.StatusConflict, "failed to create provider: "+err.Error())
@@ -134,6 +138,7 @@ func (h *LLMProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 		p.Model = input.Model
 		p.Timeout = timeout
 		p.Enabled = enabled
+		p.VerifyTLS = verifyTLS
 		p.CreatedAt = now
 		p.UpdatedAt = now
 	}
@@ -150,12 +155,13 @@ func (h *LLMProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input struct {
-		Name     string `json:"name"`
-		Endpoint string `json:"endpoint"`
-		Model    string `json:"model"`
-		APIKey   string `json:"api_key,omitempty"`
-		Timeout  *int   `json:"timeout"`
-		Enabled  *bool  `json:"enabled"`
+		Name      string `json:"name"`
+		Endpoint  string `json:"endpoint"`
+		Model     string `json:"model"`
+		APIKey    string `json:"api_key,omitempty"`
+		Timeout   *int   `json:"timeout"`
+		Enabled   *bool  `json:"enabled"`
+		VerifyTLS *bool  `json:"verify_tls"`
 	}
 
 	if err := response.DecodeJSON(r, &input); err != nil {
@@ -170,9 +176,9 @@ func (h *LLMProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 	var current models.LLMProvider
 	err = h.db.QueryRow(
-		h.p("SELECT id, name, endpoint, model, api_key, timeout, enabled FROM llm_providers WHERE id = ?"),
+		h.p("SELECT id, name, endpoint, model, api_key, timeout, enabled, verify_tls FROM llm_providers WHERE id = ?"),
 		id,
-	).Scan(&current.ID, &current.Name, &current.Endpoint, &current.Model, &current.APIKey, &current.Timeout, &current.Enabled)
+	).Scan(&current.ID, &current.Name, &current.Endpoint, &current.Model, &current.APIKey, &current.Timeout, &current.Enabled, &current.VerifyTLS)
 	if err == sql.ErrNoRows {
 		response.WriteError(w, http.StatusNotFound, "provider not found")
 		return
@@ -194,11 +200,15 @@ func (h *LLMProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if input.Enabled != nil {
 		enabled = *input.Enabled
 	}
+	verifyTLS := current.VerifyTLS
+	if input.VerifyTLS != nil {
+		verifyTLS = *input.VerifyTLS
+	}
 
 	now := time.Now()
 	_, err = h.db.Exec(
-		h.p("UPDATE llm_providers SET name=?, endpoint=?, model=?, api_key=?, timeout=?, enabled=?, updated_at=? WHERE id=?"),
-		input.Name, input.Endpoint, input.Model, apiKey, timeout, enabled, now, id,
+		h.p("UPDATE llm_providers SET name=?, endpoint=?, model=?, api_key=?, timeout=?, enabled=?, verify_tls=?, updated_at=? WHERE id=?"),
+		input.Name, input.Endpoint, input.Model, apiKey, timeout, enabled, verifyTLS, now, id,
 	)
 	if err != nil {
 		response.WriteError(w, http.StatusInternalServerError, "failed to update provider")
@@ -212,6 +222,7 @@ func (h *LLMProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 		Model:     input.Model,
 		Timeout:   timeout,
 		Enabled:   enabled,
+		VerifyTLS: verifyTLS,
 		UpdatedAt: now,
 	}
 	response.WriteJSON(w, http.StatusOK, p)
@@ -265,9 +276,9 @@ func (h *LLMProviderHandler) GenerateSummary(w http.ResponseWriter, r *http.Requ
 	// Get the enabled LLM provider
 	var provider models.LLMProvider
 	err = h.db.QueryRow(
-		h.p("SELECT id, name, endpoint, model, api_key, timeout, enabled FROM llm_providers WHERE enabled = ? ORDER BY created_at DESC LIMIT 1"),
+		h.p("SELECT id, name, endpoint, model, api_key, timeout, enabled, verify_tls FROM llm_providers WHERE enabled = ? ORDER BY created_at DESC LIMIT 1"),
 		true,
-	).Scan(&provider.ID, &provider.Name, &provider.Endpoint, &provider.Model, &provider.APIKey, &provider.Timeout, &provider.Enabled)
+	).Scan(&provider.ID, &provider.Name, &provider.Endpoint, &provider.Model, &provider.APIKey, &provider.Timeout, &provider.Enabled, &provider.VerifyTLS)
 	if err == sql.ErrNoRows {
 		response.WriteError(w, http.StatusNotFound, "no enabled LLM provider found — configure one in Settings")
 		return
@@ -337,7 +348,7 @@ Dependencies found:
 	timeout := time.Duration(provider.Timeout) * time.Second
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: !h.verifyTLS,
+			InsecureSkipVerify: !provider.VerifyTLS,
 		},
 	}
 	client := &http.Client{

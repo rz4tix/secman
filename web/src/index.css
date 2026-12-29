@@ -28,6 +28,18 @@
 
   --shadow-wanted:  0 4px 12px rgba(0,0,0,0.3), inset 0 0 0 1px rgba(0,0,0,0.1);
   --shadow-wood:    0 3px 8px rgba(0,0,0,0.4);
+
+  /* Pixel-art hard shadows — no blur */
+  --shadow-hard:      4px 4px 0 #1a0f08;
+  --shadow-hard-sm:   3px 3px 0 #1a0f08;
+  --shadow-inset-hard: inset 3px 3px 0 rgba(0,0,0,0.15);
+
+  /* Pixel-style border */
+  --border-pixel:  3px solid #3a2212;
+  --border-pixel-light: 3px solid #4d3822;
+
+  /* Pixel card bg */
+  --bg-card-pixel: #b8a080;
 }
 
 /* ---- Reset ---- */
@@ -249,36 +261,91 @@ a:hover { color: var(--rust-light); }
 .info-card:hover { border-left-color: var(--rust); background: var(--parchment); }
 .info-card h3 { font-family: var(--font-heading); font-size: 16px; font-weight: 400; margin-bottom: 8px; color: var(--ink); }
 .info-card p { font-size: 14px; color: var(--ink-muted); line-height: 1.6; font-style: italic; }
-.card { background: var(--parchment-light); border: 2px solid var(--parchment-dark); outline: 1px solid var(--dark-wood); outline-offset: 1px; padding: 24px; margin-bottom: 24px; }
+.card {
+  background: var(--parchment-light);
+  border: var(--border-pixel);
+  padding: 24px; margin-bottom: 24px;
+  box-shadow: var(--shadow-hard);
+}
 .card h3 { font-family: var(--font-heading); font-size: 18px; font-weight: 400; margin-bottom: 12px; color: var(--ink); text-transform: uppercase; letter-spacing: 0.5px; }
-.test-card .test-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+
+/* ---- Test Connection Card ---- */
+.test-card .test-form {
+  display: flex; gap: 10px; flex-wrap: wrap; align-items: stretch;
+  padding-top: 4px;
+}
 .test-card .test-form input[type="text"],
 .test-card .test-form input[type="password"] {
   flex: 1; min-width: 200px;
   background: var(--parchment-light);
-  border: 1px solid var(--parchment-dark);
-  border-bottom: 2px solid var(--wood-mid);
+  border: var(--border-pixel);
   padding: 10px 14px;
   font-size: 15px; color: var(--ink);
   outline: none; border-radius: 0;
-  transition: border-color 0.15s;
-  font-family: var(--font-body);
+  box-shadow: var(--shadow-inset-hard);
+  transition: border-color 0.15s, background 0.15s;
+  font-family: var(--font-mono);
 }
 .test-card .test-form input[type="text"]:focus,
 .test-card .test-form input[type="password"]:focus {
-  border-bottom-color: var(--rust);
-  background: var(--parchment);
+  border-color: var(--ink);
+  background: #f5ecda;
 }
 .test-card .test-form input[type="text"]::placeholder,
 .test-card .test-form input[type="password"]::placeholder {
   color: var(--ink-muted);
   font-style: italic;
 }
-.test-card .test-form .test-verify-tls { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; white-space: nowrap; color: var(--ink); }
-.test-card .test-form .test-verify-tls input { min-width: auto; flex: none; width: 16px; height: 16px; accent-color: var(--rust); }
-.test-result { margin-top: 12px; padding: 10px 14px; border: 1px solid; font-size: 13px; font-weight: 600; }
-.test-result.success { background: rgba(74,44,23,0.06); border-color: var(--dark-wood); color: var(--dark-wood); }
-.test-result.error { background: rgba(140,47,27,0.08); border-color: var(--rust); color: var(--rust); }
+
+/* Verify TLS — pixel chip/badge style */
+.test-card .test-form .test-verify-tls {
+  display: flex; align-items: center; gap: 8px;
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--ink);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  padding: 8px 12px;
+  border: 2px solid var(--parchment-dark);
+  align-self: center;
+  transition: border-color 0.15s, background 0.15s;
+}
+.test-card .test-form .test-verify-tls:hover {
+  border-color: var(--wood-mid);
+  background: rgba(0,0,0,0.04);
+}
+.test-card .test-form .test-verify-tls input[type="checkbox"] {
+  width: 18px; height: 18px;
+  accent-color: var(--rust);
+  border-radius: 0;
+  flex: none;
+  margin: 0;
+}
+
+/* Test Result — pixel cardette */
+.test-result {
+  margin-top: 14px;
+  padding: 12px 16px;
+  border: var(--border-pixel);
+  font-size: 13px;
+  font-weight: 600;
+  display: flex; align-items: center; gap: 8px;
+}
+.test-result::before { font-size: 16px; }
+.test-result.success {
+  background: rgba(74,44,23,0.08);
+  border-color: var(--dark-wood);
+  color: var(--dark-wood);
+}
+.test-result.success::before { content: '\\2713'; }
+.test-result.error {
+  background: rgba(140,47,27,0.1);
+  border-color: var(--rust);
+  color: var(--rust);
+}
+.test-result.error::before { content: '\\2717'; }
 
 /* ============================================
    Buttons — Wood Sign / Leather Label Style
@@ -290,22 +357,44 @@ a:hover { color: var(--rust-light); }
   letter-spacing: 0.3px; text-transform: uppercase;
 }
 .btn-primary {
+  font-family: var(--font-pixel);
+  font-size: 13px;
   background: var(--dark-wood); color: var(--parchment);
-  border: 2px solid var(--ink);
-  box-shadow: inset 0 -3px 0 rgba(0,0,0,0.3), var(--shadow-wood);
+  border: var(--border-pixel);
+  box-shadow: var(--shadow-hard-sm);
   text-shadow: 0 1px 2px rgba(0,0,0,0.3);
   transform: rotate(-0.5deg);
+  transition: all 0.08s;
 }
-.btn-primary:hover { background: var(--wood-mid); transform: rotate(-0.5deg) translateY(-1px); box-shadow: inset 0 -3px 0 rgba(0,0,0,0.3), 0 5px 12px rgba(0,0,0,0.3); }
-.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+.btn-primary:hover {
+  background: var(--wood-mid);
+  transform: rotate(-0.5deg) translate(1px, 1px);
+  box-shadow: 2px 2px 0 #1a0f08;
+}
+.btn-primary:active {
+  transform: translate(3px, 3px);
+  box-shadow: 1px 1px 0 #1a0f08;
+}
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; transform: none; box-shadow: var(--shadow-hard-sm); }
 .btn-secondary {
+  font-family: var(--font-pixel);
+  font-size: 12px;
   background: var(--leather); color: var(--parchment);
-  border: 2px solid var(--dark-wood);
-  box-shadow: inset 0 -2px 0 rgba(0,0,0,0.2), var(--shadow-wood);
+  border: var(--border-pixel-light);
+  box-shadow: var(--shadow-hard-sm);
   text-shadow: 0 1px 2px rgba(0,0,0,0.2);
+  transition: all 0.08s;
 }
-.btn-secondary:hover { background: var(--leather-light); transform: translateY(-1px); }
-.btn-secondary:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+.btn-secondary:hover {
+  background: var(--leather-light);
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #1a0f08;
+}
+.btn-secondary:active {
+  transform: translate(3px, 3px);
+  box-shadow: 1px 1px 0 #1a0f08;
+}
+.btn-secondary:disabled { opacity: 0.5; cursor: not-allowed; transform: none; box-shadow: var(--shadow-hard-sm); }
 .btn-sm { padding: 6px 14px; font-size: 12px; }
 .btn-edit { background: var(--gold-dim); color: var(--ink); border: 1px solid var(--gold); box-shadow: none; }
 .btn-edit:hover { background: rgba(201,163,74,0.35); transform: translateY(-1px); }
@@ -343,14 +432,24 @@ a:hover { color: var(--rust-light); }
    Forms & Inputs
    ============================================ */
 .field { margin-bottom: 16px; display: flex; flex-direction: column; gap: 6px; }
-.field label { font-size: 12px; font-weight: 700; color: var(--ink); text-transform: uppercase; letter-spacing: 1px; }
-.field input, .field select, .field textarea {
-  background: var(--parchment-light); border: 1px solid var(--parchment-dark);
-  border-bottom: 2px solid var(--wood-mid); padding: 10px 14px;
-  font-size: 15px; color: var(--ink); outline: none; border-radius: 0;
-  transition: border-color 0.15s;
+.field label {
+  font-family: var(--font-pixel);
+  font-size: 11px; font-weight: 400; color: var(--ink);
+  text-transform: uppercase; letter-spacing: 0.5px;
 }
-.field input:focus, .field select:focus { border-bottom-color: var(--rust); background: var(--parchment); }
+.field input, .field select, .field textarea {
+  background: var(--parchment-light);
+  border: var(--border-pixel);
+  padding: 10px 14px;
+  font-size: 15px; color: var(--ink); outline: none; border-radius: 0;
+  box-shadow: var(--shadow-inset-hard);
+  transition: border-color 0.15s, background 0.15s;
+}
+.field input:focus, .field select:focus {
+  border-color: var(--ink);
+  background: #f5ecda;
+  box-shadow: var(--shadow-inset-hard);
+}
 .field input::placeholder { color: var(--ink-muted); font-style: italic; }
 .field-row { display: flex; gap: 16px; }
 .field-row .field { flex: 1; }

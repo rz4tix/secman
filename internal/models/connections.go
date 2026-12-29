@@ -24,6 +24,7 @@ type LLMProvider struct {
 	APIKey    string    `json:"api_key,omitempty" db:"api_key"`
 	Timeout   int       `json:"timeout" db:"timeout"` // in seconds
 	Enabled   bool      `json:"enabled" db:"enabled"`
+	VerifyTLS bool     `json:"verify_tls" db:"verify_tls"`
 	CreatedAt time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
 }

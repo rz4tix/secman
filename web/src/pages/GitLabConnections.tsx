@@ -139,7 +139,7 @@ export default function GitLabConnections() {
         </div>
         {testResult && (
           <div className={`test-result ${testResult.success ? 'success' : 'error'}`}>
-            {testResult.success ? '✓ ' : '✕ '}{testResult.message}
+            {testResult.message}
           </div>
         )}
       </div>

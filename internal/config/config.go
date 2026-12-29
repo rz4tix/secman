@@ -9,30 +9,18 @@ import (
 
 // Config holds all configuration for the application.
 type Config struct {
-	GitLab  GitLabConfig
 	DB      DatabaseConfig
 	API     APIConfig
 	Scan    ScanConfig
-	LLM     LLMConfig
 	Webhook WebhookConfig
 	Storage StorageConfig
 	Auth    AuthConfig
 }
 
-// GitLabConfig holds GitLab-related configuration.
-type GitLabConfig struct {
-	URL        string
-	Token      string
-	VerifyTLS  bool
-	PageSize   int
-	MaxRetries int
-	RetryDelay int
-}
-
 // DatabaseConfig holds database configuration.
 type DatabaseConfig struct {
-	Type        string // "sqlite" or "postgres"
-	DSN         string
+	Type         string // "sqlite" or "postgres"
+	DSN          string
 	MaxOpenConns int
 	MaxIdleConns int
 }
@@ -61,15 +49,6 @@ type ScanConfig struct {
 	Cache         bool
 }
 
-// LLMConfig holds LLM integration configuration.
-type LLMConfig struct {
-	Enabled   bool
-	Endpoint  string
-	Model     string
-	Timeout   time.Duration
-	VerifyTLS bool
-}
-
 // WebhookConfig holds webhook configuration.
 type WebhookConfig struct {
 	Enabled bool
@@ -78,8 +57,8 @@ type WebhookConfig struct {
 
 // StorageConfig holds storage configuration.
 type StorageConfig struct {
-	TempDir     string
-	ArchiveDir  string
+	TempDir    string
+	ArchiveDir string
 }
 
 // Load reads configuration from environment variables and .env file.
@@ -91,12 +70,6 @@ func Load() (*Config, error) {
 	v.SetDefault("DB_DSN", "./data/secman.db")
 	v.SetDefault("DB_MAX_OPEN_CONNS", 10)
 	v.SetDefault("DB_MAX_IDLE_CONNS", 5)
-
-	v.SetDefault("GITLAB_URL", "https://gitlab.com")
-	v.SetDefault("GITLAB_VERIFY_TLS", true)
-	v.SetDefault("GITLAB_PAGE_SIZE", 100)
-	v.SetDefault("GITLAB_MAX_RETRIES", 3)
-	v.SetDefault("GITLAB_RETRY_DELAY", 1)
 
 	v.SetDefault("API_HOST", "0.0.0.0")
 	v.SetDefault("API_PORT", 8080)
@@ -110,11 +83,6 @@ func Load() (*Config, error) {
 	v.SetDefault("SCAN_MAX_REPO_SIZE", 500)
 	v.SetDefault("SCAN_INCREMENTAL", true)
 	v.SetDefault("SCAN_CACHE", true)
-
-	v.SetDefault("LLM_ENABLED", false)
-	v.SetDefault("LLM_ENDPOINT", "http://localhost:8000/v1")
-	v.SetDefault("LLM_TIMEOUT", "30s")
-	v.SetDefault("LLM_VERIFY_TLS", true)
 
 	v.SetDefault("WEBHOOK_ENABLED", false)
 
@@ -148,20 +116,7 @@ func Load() (*Config, error) {
 		scanTimeout = 5 * time.Minute
 	}
 
-	llmTimeout, err := time.ParseDuration(v.GetString("LLM_TIMEOUT"))
-	if err != nil {
-		llmTimeout = 30 * time.Second
-	}
-
 	cfg := &Config{
-		GitLab: GitLabConfig{
-			URL:        v.GetString("GITLAB_URL"),
-			Token:      v.GetString("GITLAB_TOKEN"),
-			VerifyTLS:  v.GetBool("GITLAB_VERIFY_TLS"),
-			PageSize:   v.GetInt("GITLAB_PAGE_SIZE"),
-			MaxRetries: v.GetInt("GITLAB_MAX_RETRIES"),
-			RetryDelay: v.GetInt("GITLAB_RETRY_DELAY"),
-		},
 		DB: DatabaseConfig{
 			Type:         v.GetString("DB_TYPE"),
 			DSN:          v.GetString("DB_DSN"),
@@ -185,13 +140,6 @@ func Load() (*Config, error) {
 			MaxRepoSize: v.GetInt("SCAN_MAX_REPO_SIZE"),
 			Incremental: v.GetBool("SCAN_INCREMENTAL"),
 			Cache:       v.GetBool("SCAN_CACHE"),
-		},
-		LLM: LLMConfig{
-			Enabled:   v.GetBool("LLM_ENABLED"),
-			Endpoint:  v.GetString("LLM_ENDPOINT"),
-			Model:     v.GetString("LLM_MODEL"),
-			Timeout:   llmTimeout,
-			VerifyTLS: v.GetBool("LLM_VERIFY_TLS"),
 		},
 		Webhook: WebhookConfig{
 			Enabled: v.GetBool("WEBHOOK_ENABLED"),
