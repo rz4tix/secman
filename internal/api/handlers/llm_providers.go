@@ -94,7 +94,7 @@ func (h *LLMProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := response.DecodeJSON(r, &input); err != nil {
-		response.WriteError(w, http.StatusBadRequest, "invalid request body")
+		response.WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 

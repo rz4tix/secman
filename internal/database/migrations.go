@@ -528,3 +528,42 @@ func addVerifyTLSToLLMProviders(dbType string) string {
 	}
 	return `ALTER TABLE llm_providers ADD COLUMN verify_tls INTEGER NOT NULL DEFAULT 1`
 }
+
+func createExternalSourceFindingsTable(dbType string) string {
+	serial := integerType(dbType)
+	ts := timestampType(dbType)
+	return fmt.Sprintf(`
+CREATE TABLE IF NOT EXISTS external_source_findings (
+	id %s PRIMARY KEY,
+	project_id INTEGER NOT NULL REFERENCES gitlab_projects(id) ON DELETE CASCADE,
+	scan_job_id INTEGER NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
+	branch TEXT NOT NULL DEFAULT '',
+	file_path TEXT NOT NULL,
+	line_number INTEGER DEFAULT 0,
+	source_url TEXT NOT NULL,
+	owner TEXT NOT NULL DEFAULT '',
+	source_type TEXT NOT NULL,
+	risk_level TEXT NOT NULL DEFAULT 'medium',
+	risk_reason TEXT NOT NULL DEFAULT '',
+	created_at %s NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`, serial, ts)
+}
+
+func createExternalSourceAllowlistTable(dbType string) string {
+	serial := integerType(dbType)
+	ts := timestampType(dbType)
+	return fmt.Sprintf(`
+CREATE TABLE IF NOT EXISTS external_source_allowlist (
+	id %s PRIMARY KEY,
+	host TEXT NOT NULL UNIQUE,
+	label TEXT NOT NULL DEFAULT '',
+	created_at %s NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`, serial, ts)
+}
+
+func addScanTypeToScanJobs(dbType string) string {
+	if dbType == "postgres" {
+		return `ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS scan_type TEXT NOT NULL DEFAULT 'standard'`
+	}
+	return `ALTER TABLE scan_jobs ADD COLUMN scan_type TEXT NOT NULL DEFAULT 'standard'`
+}
