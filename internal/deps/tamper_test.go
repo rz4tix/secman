@@ -184,6 +184,8 @@ func TestAddressesKeepNoPassword(t *testing.T) {
 		"ssh://user:s3cret/x@host.example/o/r",
 		"ssh://user:s3cret?x@host.example/o/r",
 		"https:user:s3cret@host.example/x",
+		"https:///user:s3cret@host.example/x",
+		"https://user:/s3cret@host.example/x",
 	} {
 		got := sourceAddress(raw)
 		if strings.Contains(got, "s3cret") {
@@ -196,9 +198,32 @@ func TestAddressesKeepNoPassword(t *testing.T) {
 	if got := sourceAddress("https://user:${PASSWORD}@pypi.corp.example/simple"); got != "https://pypi.corp.example/simple" {
 		t.Errorf("variables in the password: %q", got)
 	}
-	for _, spec := range []string{"x%20https://user:s3cret@h.example/", "https:user:s3cret@h.example/x", "HTTP:/u:s3cret@h.example/"} {
+	for _, spec := range []string{
+		"x%20https://user:s3cret@h.example/", "https:user:s3cret@h.example/x", "HTTP:/u:s3cret@h.example/",
+		"https:///user:s3cret@h.example/", "https://user:s3cret/x@h.example/", "git+https://user:s3cret?x@h.example/",
+		"ssh://user:s3cret#x@h.example/", "https:user:s3cret/x@h.example/",
+	} {
 		if got := cleanSpec(spec); strings.Contains(got, "s3cret") {
 			t.Errorf("spec keeps the password: %q", got)
+		}
+	}
+	// A port, a scope and a ref are no password.
+	for _, spec := range []string{
+		"git+https://git.example:8443/group/repo.git@v1.0",
+		"https://registry.example:8443/@scope/pkg/-/pkg-1.0.0.tgz",
+	} {
+		if got := cleanSpec(spec); got != spec {
+			t.Errorf("%q was changed to %q", spec, got)
+		}
+	}
+	for raw, want := range map[string]string{
+		"https://registry.example:8443/@scope/pkg": "https://registry.example:8443/@scope/pkg",
+		"ssh://git@github.com:owner/repo#x@y":      "ssh://github.com/owner/repo",
+		"https:///evil.example/x":                  "https://evil.example/x",
+		"https://":                                 unreadableAddress,
+	} {
+		if got := sourceAddress(raw); got != want {
+			t.Errorf("%q read as %q, want %q", raw, got, want)
 		}
 	}
 }

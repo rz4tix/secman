@@ -66,16 +66,23 @@ var scpPassword = regexp.MustCompile(`(^|[\s='"@+])[A-Za-z0-9._\-]+:[^/\s@'"]+@(
 
 // A user or password of an address, whatever is written in front of the
 // scheme: "%20https://" hides it from a pattern that looks for a word.
-var anyUserinfo = regexp.MustCompile(`(://)[^/\s'"?#]*@`)
+var anyUserinfo = regexp.MustCompile(`(://[/\\]*)[^/\s'"?#]*@`)
 
-// The same in a web address written without the slashes.
-var shortUserinfo = regexp.MustCompile(`((?i:https?):/?)[^/\s'"?#]+@`)
+// The same in a web address written with any number of slashes, or none.
+var shortUserinfo = regexp.MustCompile(`((?i:https?):[/\\]*)[^/\s'"?#]+@`)
+
+// A password with "/", "?" or "#" in it ends the authority early, so that the
+// user name reads as a host and the start of the password as its port. A port
+// made of digits is taken for a port.
+var spilledPassword = regexp.MustCompile(`((?i:https?):[/\\]*|:[/\\]{2,})` +
+	`(?:[^/\\\s'"?#@:\[\]]*:[0-9]*[^0-9/\\?#\s'"@]|[^/\\\s'"?#@:\[\]]{2,}:[/?#])[^\s'"]*@`)
 
 // cleanSpec removes credentials from a value before it is kept.
 func cleanSpec(s string) string {
 	s = redact.Text(strings.TrimSpace(s))
 	s = anyUserinfo.ReplaceAllString(s, "${1}[redacted]@")
 	s = shortUserinfo.ReplaceAllString(s, "${1}[redacted]@")
+	s = spilledPassword.ReplaceAllString(s, "${1}[redacted]@")
 	s = scpPassword.ReplaceAllString(s, "${1}[redacted]@${2}")
 	return bounded(s, maxText)
 }
@@ -124,17 +131,29 @@ func sourceAddress(raw string) string {
 	scheme, rest, _ := strings.Cut(raw, "://")
 	scheme = strings.ToLower(scheme)
 	web := scheme == "http" || scheme == "https"
+	// Web clients skip further slashes to reach the host.
+	if web {
+		rest = strings.TrimLeft(rest, `/\`)
+	}
 	end := strings.IndexAny(rest, "/?#")
 	if end < 0 {
 		end = len(rest)
 	}
 	authority, tail := rest[:end], rest[end:]
-	written := tail // with the query and fragment
 	// Some clients read "\" as "/", which would change what the host is.
 	if strings.Contains(authority, `\`) {
 		return unreadableAddress
 	}
+	// Without a user before the host, an "@" further on may end a password that
+	// holds "/", "?" or "#".
+	spilled := spilledPassword.FindStringIndex("://" + rest)
+	if !strings.Contains(authority, "@") && spilled != nil && spilled[0] == 0 {
+		return unreadableAddress
+	}
 	authority = authority[strings.LastIndexByte(authority, '@')+1:]
+	if web && authority == "" {
+		return unreadableAddress
+	}
 	// The query and fragment are not kept, so nothing in them decides whether
 	// the rest can be read.
 	if i := strings.IndexAny(tail, "?#"); i >= 0 {
@@ -152,8 +171,8 @@ func sourceAddress(raw string) string {
 	// npm also takes "ssh://git@host:owner/repository".
 	if scheme == "ssh" && !strings.HasPrefix(authority, "[") {
 		if host, first, found := strings.Cut(authority, ":"); found && strings.Trim(first, "0123456789") != "" {
-			// An "@" further on means that this was a password, not a folder.
-			if strings.Contains(first+written, "@") {
+			// An "@" in the path means that this was a password, not a folder.
+			if strings.Contains(first+tail, "@") {
 				return unreadableAddress
 			}
 			authority, tail = host, "/"+first+tail
