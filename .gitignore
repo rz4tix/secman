@@ -1,5 +1,5 @@
 # ── Binaries ──
-secman
+/secman
 secman.exe
 *.exe
 *.exe~
