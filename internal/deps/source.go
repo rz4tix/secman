@@ -1,0 +1,272 @@
+package deps
+
+import (
+	"net/url"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/rz4tix/secman/internal/redact"
+)
+
+const (
+	maxName    = 256
+	maxText    = 512
+	maxAddress = 1024
+)
+
+// Shown instead of an address that cannot be read and may hold a password.
+const unreadableAddress = "[unreadable address]"
+
+// bounded cuts a value taken from a repository file, so that a crafted file
+// cannot fill the database.
+func bounded(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
+}
+
+// "user:password@host:path", which is not a URL.
+var scpPassword = regexp.MustCompile(`(^|[\s='"@+])[A-Za-z0-9._\-]+:[^/\s@'"]+@([A-Za-z0-9.\-]+:)`)
+
+// cleanSpec removes credentials from a value before it is kept.
+func cleanSpec(s string) string {
+	s = redact.Text(strings.TrimSpace(s))
+	s = scpPassword.ReplaceAllString(s, "${1}[redacted]@${2}")
+	return bounded(s, maxText)
+}
+
+var scpAddress = regexp.MustCompile(`^[A-Za-z0-9._\-]+(?::[^/\s@]*)?@([A-Za-z0-9.\-]+):([^\s]*)$`)
+
+// sourceAddress is an address from a repository file as it may be stored and
+// shown: without user name, password, query and fragment.
+func sourceAddress(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	raw = strings.TrimPrefix(raw, "git+")
+	// "sparse+https://" and "registry+https://" name a protocol after the plus.
+	if i := strings.Index(raw, "://"); i > 0 {
+		if j := strings.LastIndexByte(raw[:i], '+'); j >= 0 {
+			raw = raw[j+1:]
+		}
+	} else if m := scpAddress.FindStringSubmatch(raw); m != nil {
+		if strings.Contains(m[2], "@") {
+			return unreadableAddress // the path would hold part of a password
+		}
+		raw = "ssh://" + m[1] + "/" + strings.TrimPrefix(m[2], "/")
+	} else {
+		return cleanSpec(raw)
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		if strings.Contains(raw, "@") {
+			return unreadableAddress
+		}
+		return bounded(redact.Text(raw), maxAddress)
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Host != "" {
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		if port := u.Port(); port != "" {
+			host += ":" + port
+		}
+		u.Host = host
+	}
+	return bounded(redact.Text(u.String()), maxAddress)
+}
+
+// hostOf returns the host of an address, or "" when it has none. The host is
+// taken from the parsed URL, never matched against the text of the address.
+func hostOf(address string) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme == "" {
+		return ""
+	}
+	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+}
+
+// Hosts of the public registries of each ecosystem.
+var officialHosts = map[string][]string{
+	EcosystemNPM:      {"registry.npmjs.org", "registry.yarnpkg.com", "registry.npmjs.com"},
+	EcosystemPip:      {"pypi.org", "files.pythonhosted.org", "pypi.python.org"},
+	EcosystemGo:       {"proxy.golang.org"},
+	EcosystemMaven:    {"repo.maven.apache.org", "repo1.maven.org", "dl.google.com", "maven.google.com", "plugins.gradle.org"},
+	EcosystemNuGet:    {"api.nuget.org", "www.nuget.org", "nuget.org"},
+	EcosystemCargo:    {"crates.io", "index.crates.io", "static.crates.io"},
+	EcosystemRubyGems: {"rubygems.org"},
+	EcosystemComposer: {"repo.packagist.org", "packagist.org"},
+}
+
+// defaultRegistry is where a package manager looks when nothing says otherwise.
+var defaultRegistry = map[string]string{
+	EcosystemNPM:      "https://registry.npmjs.org",
+	EcosystemPip:      "https://pypi.org/simple",
+	EcosystemMaven:    "https://repo1.maven.org/maven2",
+	EcosystemNuGet:    "https://api.nuget.org/v3/index.json",
+	EcosystemCargo:    "https://index.crates.io",
+	EcosystemRubyGems: "https://rubygems.org",
+	EcosystemComposer: "https://repo.packagist.org",
+}
+
+// officialAddress reports whether an address is one of the public registry of
+// the ecosystem.
+func officialAddress(ecosystem, address string) bool {
+	u, err := url.Parse(address)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return slices.Contains(officialHosts[ecosystem], host)
+}
+
+// insecureAddress reports whether fetching the address is not protected
+// against tampering on the way.
+func insecureAddress(address string) bool {
+	u, err := url.Parse(address)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "git")
+}
+
+var commitSHA = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
+
+func isCommitSHA(ref string) bool { return commitSHA.MatchString(ref) }
+
+// gitRef reads the ref from the part of a git address after "#".
+func gitRef(fragment string) string {
+	ref := ""
+	for _, part := range strings.Split(fragment, "&") {
+		key, value, found := strings.Cut(part, "=")
+		if !found {
+			if ref == "" {
+				ref = strings.TrimPrefix(part, "semver:")
+			}
+			continue
+		}
+		switch key {
+		case "commit":
+			return bounded(cleanSpec(value), 128)
+		case "tag", "head", "branch":
+			ref = value
+		}
+	}
+	return bounded(cleanSpec(ref), 128)
+}
+
+var shortcutHosts = map[string]string{
+	"github:":    "https://github.com/",
+	"gitlab:":    "https://gitlab.com/",
+	"bitbucket:": "https://bitbucket.org/",
+	"gist:":      "https://gist.github.com/",
+}
+
+// gitSource reports whether a spec asks for a git repository, and if so which
+// one and at which ref.
+func gitSource(spec string) (address, ref string, ok bool) {
+	base, fragment, _ := strings.Cut(strings.TrimSpace(spec), "#")
+	lower := strings.ToLower(base)
+	for shortcut, host := range shortcutHosts {
+		if strings.HasPrefix(lower, shortcut) {
+			return sourceAddress(host + base[len(shortcut):]), gitRef(fragment), true
+		}
+	}
+	switch {
+	case strings.HasPrefix(lower, "git+"), strings.HasPrefix(lower, "git://"),
+		strings.HasPrefix(lower, "ssh://"), strings.HasPrefix(lower, "git@"):
+	case (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) &&
+		(strings.HasSuffix(beforeQuery(lower), ".git") || strings.HasPrefix(fragment, "commit=")):
+	default:
+		return "", "", false
+	}
+	return sourceAddress(base), gitRef(fragment), true
+}
+
+func beforeQuery(address string) string {
+	before, _, _ := strings.Cut(address, "?")
+	return before
+}
+
+var archiveExtensions = []string{".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"}
+
+func trimArchiveExtension(name string) string {
+	for _, extension := range archiveExtensions {
+		if trimmed, ok := strings.CutSuffix(name, extension); ok {
+			return trimmed
+		}
+	}
+	return name
+}
+
+// archiveSource reports whether an address downloads a snapshot of a git
+// repository, and if so of which one and at which ref.
+func archiveSource(address string) (repository, ref string, ok bool) {
+	u, err := url.Parse(address)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	switch {
+	case host == "codeload.github.com" && len(parts) >= 4:
+		return u.Scheme + "://github.com/" + parts[0] + "/" + parts[1], trimArchiveExtension(parts[len(parts)-1]), true
+	case host == "github.com" && len(parts) >= 4 && parts[2] == "archive":
+		return u.Scheme + "://github.com/" + parts[0] + "/" + parts[1], trimArchiveExtension(parts[len(parts)-1]), true
+	}
+	if before, after, found := strings.Cut(u.Path, "/-/archive/"); found {
+		ref, _, _ := strings.Cut(after, "/")
+		u.Path, u.RawPath = before, ""
+		return sourceAddress(u.String()), trimArchiveExtension(ref), true
+	}
+	return "", "", false
+}
+
+// registryTarball reports whether an address has the form registries use for
+// their downloads.
+func registryTarball(address string) bool {
+	u, err := url.Parse(address)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return officialAddress(EcosystemNPM, address) || host == "npm.pkg.github.com" ||
+		(strings.Contains(u.Path, "/-/") && strings.HasSuffix(u.Path, ".tgz"))
+}
+
+var driveLetter = regexp.MustCompile(`^[A-Za-z]:`)
+
+// localPath resolves a path written in a file of the repository. It reports
+// whether the result is outside the repository.
+func localPath(fromFile, p string) (string, bool) {
+	p = strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	if p == "" {
+		return ".", false
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") || strings.HasPrefix(p, "$") ||
+		strings.HasPrefix(p, "%") || driveLetter.MatchString(p) {
+		return bounded(p, maxText), true
+	}
+	joined := path.Join(path.Dir(fromFile), p)
+	return bounded(joined, maxText), joined == ".." || strings.HasPrefix(joined, "../")
+}
+
+// isPathSpec reports whether a version spec is written as a path.
+func isPathSpec(s string) bool {
+	return s == "." || s == ".." || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") ||
+		strings.HasPrefix(s, `.\`) || strings.HasPrefix(s, `..\`) || strings.HasPrefix(s, "/") ||
+		strings.HasPrefix(s, "~/") || driveLetter.MatchString(s)
+}
