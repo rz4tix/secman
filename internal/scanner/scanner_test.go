@@ -6,8 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/rz4tix/secman/internal/database"
+	"github.com/rz4tix/secman/internal/models"
 )
 
 func noFingerprint(...string) string { return "" }
@@ -33,7 +37,10 @@ func TestFindSecrets(t *testing.T) {
 		{"a.env", "PASSWORD=abc\x00defghijk", ""},
 	}
 	for _, c := range cases {
-		findings := findSecrets(c.file, []byte(c.content), noFingerprint)
+		findings, truncated := findSecrets(c.file, []byte(c.content), noFingerprint)
+		if truncated {
+			t.Errorf("%s %q: reported as truncated", c.file, c.content)
+		}
 		got := ""
 		if len(findings) > 0 {
 			got = findings[0].Title
@@ -49,8 +56,9 @@ func TestFindSecrets(t *testing.T) {
 			}
 		}
 	}
-	if n := len(findSecrets("a.py", []byte(strings.Repeat("k = '"+key+"'\n", 1000)), noFingerprint)); n != maxFindingsPerFile {
-		t.Errorf("findings from one file: %d", n)
+	findings, truncated := findSecrets("a.py", []byte(strings.Repeat("k = '"+key+"'\n", 1000)), noFingerprint)
+	if len(findings) != maxFindingsPerFile || !truncated {
+		t.Errorf("findings from one file: %d, truncated %v", len(findings), truncated)
 	}
 }
 
@@ -160,4 +168,81 @@ func FuzzParsers(f *testing.F) {
 			findSecrets(file, []byte(content), noFingerprint)
 		}
 	})
+}
+
+// A very long line must not hide the dependencies that follow it.
+func TestLongLines(t *testing.T) {
+	long := strings.Repeat("x", 2<<20)
+	deps := NewDependencyScanner(nil)
+	for file, content := range map[string]string{
+		"requirements.txt": "# " + long + "\nrequests==2.28.1\n",
+		"go.mod":           "// " + long + "\nrequire golang.org/x/text v0.3.0\n",
+		"Gemfile":          "# " + long + "\ngem 'rack', '2.2.3'\n",
+	} {
+		if got := extractPackages(file, []byte(content)); len(got) != 1 {
+			t.Errorf("%s: %d packages after a long line", file, len(got))
+		}
+	}
+	// The parsers for suspicious dependencies read line by line too.
+	for file, line := range map[string]string{
+		"requirements.txt": "git+http://example.test/a.git",
+		"go.mod":           "github.com/someone/tool v0.0.1",
+		"Gemfile":          "gem 'rails', git: 'http://example.test/rails.git'",
+		"build.gradle":     "implementation 'a:b:+'",
+		"Cargo.toml":       "[dependencies]\nreqeusts = \"*\"",
+		"go.sum":           "github.com/someone/tool v0.0.1",
+	} {
+		comment := "# "
+		if file == "go.mod" || file == "build.gradle" {
+			comment = "// "
+		}
+		without := len(deps.ScanFile(1, 1, file, []byte(line+"\n")))
+		with := len(deps.ScanFile(1, 1, file, []byte(comment+long+"\n"+line+"\n")))
+		if without == 0 {
+			t.Logf("%s: the sample produces no finding", file)
+		}
+		if with < without {
+			t.Errorf("%s: %d findings after a long line, %d without it", file, with, without)
+		}
+	}
+}
+
+// A limit that cuts a check short is recorded, so that earlier results are kept.
+func TestScanLimits(t *testing.T) {
+	box, err := database.NewSecretBox(strings.Repeat("k", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(&database.DB{Secrets: box}, nil, 0)
+	deps := NewDependencyScanner(s.db)
+
+	r := newScanResult()
+	r.findings = make([]models.Finding, maxFindingsPerScan)
+	r.dependencies = make([]models.DependencyFinding, maxDependenciesScan)
+	if err := s.examine(r, deps, 1, 1, "app.env", []byte("A=1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.examine(r, deps, 1, 1, "package.json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if !r.secretsCut["app.env"] || !r.dependenciesCut["package.json"] {
+		t.Errorf("secrets cut: %v, dependencies cut: %v", r.secretsCut, r.dependenciesCut)
+	}
+
+	// Vulnerabilities have their own limit: secrets cannot use it up.
+	r = newScanResult()
+	r.findings = make([]models.Finding, maxFindingsPerScan)
+	lodash := packageRef{Ecosystem: "npm", Name: "lodash", Version: "4.17.20", File: "package.json"}
+	r.packages = []packageRef{lodash}
+	s.addVulnerabilities(context.Background(), r)
+	if len(r.findings) == maxFindingsPerScan || r.keepVulnerabilities {
+		t.Errorf("secrets used up the limit for vulnerabilities")
+	}
+
+	r = newScanResult()
+	r.packages = slices.Repeat([]packageRef{lodash}, maxFindingsPerScan+1)
+	s.addVulnerabilities(context.Background(), r)
+	if len(r.findings) != maxFindingsPerScan || !r.keepVulnerabilities || len(r.notes) != 1 {
+		t.Errorf("findings %d, keep %v, notes %v", len(r.findings), r.keepVulnerabilities, r.notes)
+	}
 }

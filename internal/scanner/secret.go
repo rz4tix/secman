@@ -173,13 +173,13 @@ const maxFindingsPerFile = 100
 
 // findSecrets returns a finding for each secret in a file. The secret itself is
 // not included: the description holds a mask, and fingerprint identifies it.
-func findSecrets(filePath string, content []byte, fingerprint func(...string) string) []models.Finding {
+// truncated reports that the file holds more than maxFindingsPerFile of them.
+func findSecrets(filePath string, content []byte, fingerprint func(...string) string) (findings []models.Finding, truncated bool) {
 	if bytes.IndexByte(content[:min(len(content), 8000)], 0) >= 0 {
-		return nil // binary file
+		return nil, false // binary file
 	}
 	configFile := isConfigFile(path.Base(filePath))
 
-	var findings []models.Finding
 	occurrences := map[string]int{}
 	for lineNum, line := range strings.Split(string(content), "\n") {
 		line = strings.TrimSuffix(line, "\r")
@@ -196,7 +196,7 @@ func findSecrets(filePath string, content []byte, fingerprint func(...string) st
 					continue
 				}
 				if len(findings) >= maxFindingsPerFile {
-					return findings
+					return findings, true
 				}
 				key := pattern.Name + "\x00" + value
 				occurrences[key]++
@@ -216,5 +216,5 @@ func findSecrets(filePath string, content []byte, fingerprint func(...string) st
 		}
 	}
 
-	return findings
+	return findings, false
 }

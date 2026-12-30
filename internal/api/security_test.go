@@ -8,6 +8,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -172,6 +173,9 @@ func (c *client) do(method, path string, body any, headers ...string) reply {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	req.Header.Set("X-Requested-With", "test")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	for i := 0; i+1 < len(headers); i += 2 {
 		if headers[i+1] == "" {
 			req.Header.Del(headers[i])
@@ -469,6 +473,89 @@ func TestLoginThrottle(t *testing.T) {
 	for _, header := range []string{"X-Forwarded-For", "X-Real-IP", "True-Client-IP"} {
 		r := c.do("POST", "/api/v1/auth/login", map[string]string{"username": "admin", "password": adminPassword}, header, "203.0.113.9")
 		want(t, r, 429, "faked "+header)
+	}
+}
+
+// A form on another site cannot sign a visitor in: it cannot send JSON's
+// content type.
+func TestLoginNeedsJSON(t *testing.T) {
+	h := newHarness(t)
+	c := h.anonymous()
+	body := map[string]string{"username": "admin", "password": adminPassword}
+	for _, contentType := range []string{"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"} {
+		r := c.do("POST", "/api/v1/auth/login", body, "Content-Type", contentType)
+		want(t, r, 415, "login with Content-Type "+contentType)
+		if r.header.Get("Set-Cookie") != "" {
+			t.Errorf("%q: a cookie was set", contentType)
+		}
+	}
+	want(t, c.do("POST", "/api/v1/auth/login", body, "Content-Type", "application/json; charset=utf-8"), 200, "JSON login")
+}
+
+// A sign-in that is checking the old password while it is reset leaves no
+// session behind.
+func TestPasswordResetDuringLogin(t *testing.T) {
+	h := newHarness(t)
+	id := h.createUser(h.admin(), "victim", "user")
+
+	stop := make(chan struct{})
+	started := make(chan struct{}, 64)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				_, err := h.auth.Login(auth.LoginRequest{Username: "victim", Password: "victim-password"}, "t", "192.0.2.1")
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err != nil && !errors.Is(err, auth.ErrInvalidCredentials) {
+					t.Errorf("login: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	<-started
+	if err := h.auth.ResetPassword(id, "a-new-password"); err != nil {
+		t.Fatal(err)
+	}
+	close(stop)
+	wg.Wait()
+
+	if n := h.num("SELECT COUNT(*) FROM sessions WHERE user_id = ?", id); n != 0 {
+		t.Errorf("%d session(s) signed in with the old password survived the reset", n)
+	}
+}
+
+// What a limit kept a scan from looking at is not taken for fixed.
+func TestScanLimitKeepsFindings(t *testing.T) {
+	line := func(i int) string { return fmt.Sprintf("v%d = '%s%04d'\n", i, awsKey[:16], 9000+i) }
+	s := newScanHarness(t, map[string]string{"keys.py": line(500)})
+	if status, message := s.scan(); status != "completed" || message != "" {
+		t.Fatalf("scan %s: %q", status, message)
+	}
+	s.exec("UPDATE findings SET status = 'resolved'")
+	original := s.num("SELECT id FROM findings")
+
+	var padded strings.Builder
+	for i := range 150 {
+		padded.WriteString(line(i))
+	}
+	s.gitlab.set("keys.py", padded.String()+line(500))
+	status, message := s.scan()
+	if status != "completed" || !strings.Contains(message, "not every secret was reported in 1 file(s)") {
+		t.Errorf("scan %s does not say it was cut short: %q", status, message)
+	}
+	if n := s.num("SELECT COUNT(*) FROM findings WHERE id = ? AND status = 'resolved'", original); n != 1 {
+		t.Error("a finding pushed past the limit was deleted")
 	}
 }
 

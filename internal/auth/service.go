@@ -125,12 +125,23 @@ func (s *Service) Login(req LoginRequest, userAgent, ip string) (*LoginResponse,
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate tokens: %w", err)
 	}
-	_, err = s.db.Exec(
-		s.db.Rebind("INSERT INTO sessions (user_id, sid, refresh_token, user_agent, ip, expires_at) VALUES (?, ?, ?, ?, ?, ?)"),
-		user.ID, sessionID, hashToken(tokens.RefreshToken), userAgent, ip, time.Now().Add(s.cfg.RefreshTokenTTL),
+	// Checking the password takes time, in which it may be changed or reset and
+	// the sessions revoked. The session is stored only if the hash that was
+	// checked is still current.
+	insert := `INSERT INTO sessions (user_id, sid, refresh_token, user_agent, ip, expires_at)
+		SELECT id, ?, ?, ?, ?, ? FROM users WHERE id = ? AND password_hash = ?`
+	if s.db.Type == "postgres" {
+		insert += " FOR SHARE" // waits for a password update that is in progress
+	}
+	res, err := s.db.Exec(s.db.Rebind(insert),
+		sessionID, hashToken(tokens.RefreshToken), userAgent, ip, time.Now().Add(s.cfg.RefreshTokenTTL),
+		user.ID, user.PasswordHash,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to store session: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return nil, ErrInvalidCredentials
 	}
 
 	return &LoginResponse{User: &user, TokenPair: *tokens}, nil
@@ -320,12 +331,15 @@ func (s *Service) ChangePassword(userID int64, sessionID, oldPassword, newPasswo
 		return err
 	}
 
-	_, err = s.db.Exec(
-		s.db.Rebind("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?"),
-		newHash, time.Now(), userID,
+	res, err := s.db.Exec(
+		s.db.Rebind("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?"),
+		newHash, time.Now(), userID, currentHash,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to change password: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("current password is incorrect")
 	}
 	return s.revokeSessions(userID, sessionID)
 }

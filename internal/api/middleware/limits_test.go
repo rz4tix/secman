@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -67,5 +68,28 @@ func TestLoginThrottle(t *testing.T) {
 			t.Fatalf("sign-in %d refused", i+1)
 		}
 		throttle.Succeeded("d", "bob")
+	}
+}
+
+// One IPv6 host has a whole /64 of addresses to guess from.
+func TestLoginThrottleIPv6(t *testing.T) {
+	throttle := NewLoginThrottle()
+	for i := 0; i < maxFailuresByUser; i++ {
+		throttle.Reserve(fmt.Sprintf("2001:db8:1:2::%x", i+1), "admin")
+	}
+	if _, ok := throttle.Reserve("2001:db8:1:2:ffff:ffff:ffff:ffff", "admin"); ok {
+		t.Error("changing the address within a /64 avoids the limit")
+	}
+	if _, ok := throttle.Reserve("2001:db8:1:3::1", "admin"); !ok {
+		t.Error("another network shares the limit")
+	}
+	for i := 0; i < maxFailuresByUser; i++ {
+		throttle.Reserve("::ffff:192.0.2.1", "bob")
+	}
+	if _, ok := throttle.Reserve("192.0.2.1", "bob"); ok {
+		t.Error("the mapped form of an IPv4 address is counted apart")
+	}
+	if _, ok := throttle.Reserve("192.0.2.2", "bob"); !ok {
+		t.Error("IPv4 addresses are grouped")
 	}
 }

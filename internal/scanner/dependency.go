@@ -1,7 +1,6 @@
 package scanner
 
 import (
-"bufio"
 "encoding/json"
 "fmt"
 "path/filepath"
@@ -104,9 +103,8 @@ return findings
 // scanRequirements parses pip requirements.txt.
 func (ds *DependencyScanner) scanRequirements(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
 continue
 }
@@ -124,9 +122,8 @@ return findings
 // scanGoMod parses go.mod for dependencies.
 func (ds *DependencyScanner) scanGoMod(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if strings.HasPrefix(line, "require (") || strings.HasPrefix(line, "require ") {
 continue
 }
@@ -146,9 +143,8 @@ return findings
 // scanGemfile parses Gemfile for dependencies.
 func (ds *DependencyScanner) scanGemfile(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if strings.HasPrefix(line, "gem ") {
 parts := strings.Split(line, ",")
 if len(parts) >= 1 {
@@ -202,9 +198,8 @@ return findings
 // scanGradle parses build.gradle for dependencies.
 func (ds *DependencyScanner) scanGradle(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 // Match lines like: implementation 'group:name:version' or compile 'name:version'
 if strings.Contains(line, "implementation ") || strings.Contains(line, "api ") ||
 strings.Contains(line, "compile ") || strings.Contains(line, "runtime ") {
@@ -226,10 +221,9 @@ return findings
 // scanCargo parses Cargo.toml for dependencies.
 func (ds *DependencyScanner) scanCargo(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
 var inDeps bool
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if strings.HasPrefix(line, "[dependencies]") {
 inDeps = true
 continue
@@ -305,9 +299,8 @@ return findings
 // scanGeneric performs basic line-level scanning for unknown formats.
 func (ds *DependencyScanner) scanGeneric(projectID, scanJobID int64, filePath, ecosystem string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 continue
 }

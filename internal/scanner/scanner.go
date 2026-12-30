@@ -25,7 +25,7 @@ const (
 // Limits on a single scan.
 const (
 	maxTreeEntries        = 50000
-	maxFindingsPerScan    = 5000
+	maxFindingsPerScan    = 5000 // secrets and vulnerable dependencies are counted apart
 	maxDependenciesScan   = 20000
 	defaultMaxRepoSizeMiB = 500
 )
@@ -83,10 +83,18 @@ type scanResult struct {
 
 	read    map[string]bool // files whose content was examined
 	present map[string]bool // files in the tree; nil if the listing was cut short
-	notes   []string        // files or checks that were skipped
-	stopped string          // why the scan ended early, if it did
+	// Files in which a limit cut a check short. What an earlier scan found
+	// there is kept, because it was not looked for this time.
+	secretsCut      map[string]bool
+	dependenciesCut map[string]bool
+	notes           []string // files or checks that were skipped
+	stopped         string   // why the scan ended early, if it did
 	// vulnerabilities could not be fully checked, so earlier ones are kept
 	keepVulnerabilities bool
+}
+
+func newScanResult() *scanResult {
+	return &scanResult{read: map[string]bool{}, secretsCut: map[string]bool{}, dependenciesCut: map[string]bool{}}
 }
 
 var vendoredDirectories = map[string]bool{
@@ -133,12 +141,23 @@ func (s *Scanner) examine(r *scanResult, deps *DependencyScanner, projectID, job
 		}
 	}()
 
+	base := path.Base(filePath)
 	if len(r.dependencies) < maxDependenciesScan {
 		r.dependencies = append(r.dependencies, deps.ScanFile(projectID, jobID, filePath, content)...)
+	} else if detectEcosystem(base) != "" || isSourceFile(path.Ext(base)) {
+		r.dependenciesCut[filePath] = true
 	}
 	r.packages = append(r.packages, extractPackages(filePath, content)...)
-	if shouldScanForSecrets(path.Base(filePath)) && len(r.findings) < maxFindingsPerScan {
-		r.findings = append(r.findings, findSecrets(filePath, content, s.db.Fingerprint)...)
+	if shouldScanForSecrets(base) {
+		if len(r.findings) >= maxFindingsPerScan {
+			r.secretsCut[filePath] = true
+		} else {
+			found, truncated := findSecrets(filePath, content, s.db.Fingerprint)
+			r.findings = append(r.findings, found...)
+			if truncated {
+				r.secretsCut[filePath] = true
+			}
+		}
 	}
 	return nil
 }
@@ -152,7 +171,7 @@ func (s *Scanner) readRepository(ctx context.Context, client *gitlab.Client, pro
 	}
 	slices.SortFunc(files, scanOrder)
 
-	r := &scanResult{read: map[string]bool{}}
+	r := newScanResult()
 	if truncated {
 		r.stopped = fmt.Sprintf("only the first %d entries of the repository tree were listed", maxTreeEntries)
 	} else {
@@ -209,6 +228,14 @@ func (s *Scanner) readRepository(ctx context.Context, client *gitlab.Client, pro
 	if failed > 0 {
 		r.notes = append(r.notes, fmt.Sprintf("%d file(s) could not be read", failed))
 	}
+	if n := len(r.secretsCut); n > 0 {
+		r.notes = append(r.notes, fmt.Sprintf("not every secret was reported in %d file(s): the limit is %d a file and %d a scan",
+			n, maxFindingsPerFile, maxFindingsPerScan))
+	}
+	if n := len(r.dependenciesCut); n > 0 {
+		r.notes = append(r.notes, fmt.Sprintf("the limit of %d dependency findings was reached, %d file(s) were not checked",
+			maxDependenciesScan, n))
+	}
 	return r, nil
 }
 
@@ -230,11 +257,15 @@ func (s *Scanner) addVulnerabilities(ctx context.Context, r *scanResult) {
 		}
 	}
 
+	added := 0
 	for i, p := range r.packages {
 		for _, v := range matches[i] {
-			if len(r.findings) >= maxFindingsPerScan {
+			if added >= maxFindingsPerScan {
+				r.notes = append(r.notes, fmt.Sprintf("only the first %d vulnerable dependencies were reported", maxFindingsPerScan))
+				r.keepVulnerabilities = true
 				return
 			}
+			added++
 			advice := "No fixed version is listed."
 			if v.Fixed != "" {
 				advice = fmt.Sprintf("Fixed in version %s.", v.Fixed)

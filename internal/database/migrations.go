@@ -203,7 +203,7 @@ func redactStoredSecrets(db *DB) error {
 		if kind == "hardcoded_secret" {
 			clean = redact.SecretDescription(clean)
 		}
-		clean = redact.URLCredentials(clean)
+		clean = redact.Text(clean)
 		if clean != description {
 			changed[id] = clean
 		}
@@ -236,10 +236,10 @@ func redactStoredSecrets(db *DB) error {
 		}
 		clean := dependency{
 			id:      d.id,
-			name:    redact.URLCredentials(d.name),
-			version: redact.URLCredentials(d.version),
-			reason:  redact.URLCredentials(d.reason),
-			match:   redact.URLCredentials(d.match),
+			name:    redact.Text(d.name),
+			version: redact.Text(d.version),
+			reason:  redact.Text(d.reason),
+			match:   redact.Text(d.match),
 		}
 		if clean != d {
 			dependencies = append(dependencies, clean)

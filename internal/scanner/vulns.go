@@ -1,8 +1,6 @@
 package scanner
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"path"
 	"regexp"
@@ -98,6 +96,12 @@ func cleanVersion(declared string) (string, bool) {
 
 var gemLine = regexp.MustCompile(`^gem\s+['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?`)
 
+// splitLines returns every line of a file, however long it is. A bufio.Scanner
+// would stop at a long line, hiding every dependency after it.
+func splitLines(content []byte) []string {
+	return strings.Split(string(content), "\n")
+}
+
 // extractPackages reads the dependencies declared by a manifest file.
 func extractPackages(filePath string, content []byte) []packageRef {
 	var out []packageRef
@@ -107,10 +111,8 @@ func extractPackages(filePath string, content []byte) []packageRef {
 		}
 	}
 	lines := func(visit func(line string)) {
-		sc := bufio.NewScanner(bytes.NewReader(content))
-		sc.Buffer(make([]byte, 64*1024), 1<<20)
-		for sc.Scan() {
-			visit(strings.TrimSpace(sc.Text()))
+		for _, line := range splitLines(content) {
+			visit(strings.TrimSpace(line))
 		}
 	}
 

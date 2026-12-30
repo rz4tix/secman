@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"math"
+	"mime"
 	"net/http"
 	"strconv"
 	"time"
@@ -63,6 +64,14 @@ func fromApplication(w http.ResponseWriter, r *http.Request) bool {
 
 // Login handles POST /api/v1/auth/login
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+	// Another site can make a browser post a plain form here, which would sign
+	// the visitor in to an account of its choosing. It cannot send this type
+	// without a CORS preflight, which is refused.
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		response.WriteError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
 	var req auth.LoginRequest
 	if err := response.DecodeJSON(r, &req); err != nil {
 		response.WriteError(w, http.StatusBadRequest, "invalid request body")

@@ -91,8 +91,8 @@ func (s *Scanner) storeFindings(tx *sql.Tx, projectID int64, branch string, r *s
 	for i := range r.findings {
 		f := &r.findings[i]
 		f.ProjectID, f.Branch = projectID, branch
-		f.Title = redact.URLCredentials(f.Title)
-		f.Description = redact.URLCredentials(f.Description)
+		f.Title = redact.Text(f.Title)
+		f.Description = redact.Text(f.Description)
 		if f.Fingerprint != "" {
 			if seen[f.Fingerprint] {
 				continue
@@ -121,6 +121,9 @@ func (s *Scanner) storeFindings(tx *sql.Tx, projectID int64, branch string, r *s
 			continue
 		}
 		if e.kind == findingVulnerable && r.keepVulnerabilities {
+			continue
+		}
+		if e.kind == findingSecret && r.secretsCut[e.file] {
 			continue
 		}
 		if e.kind != findingSecret && e.kind != findingVulnerable {
@@ -153,7 +156,7 @@ func (s *Scanner) storeDependencies(tx *sql.Tx, projectID, jobID int64, branch s
 			rows.Close()
 			return err
 		}
-		if r.superseded(file) {
+		if r.superseded(file) && !r.dependenciesCut[file] {
 			stale = append(stale, id)
 		}
 	}
@@ -182,9 +185,9 @@ func (s *Scanner) storeDependencies(tx *sql.Tx, projectID, jobID int64, branch s
 		}
 		seen[k] = true
 		if _, err := tx.Exec(insert, d.ProjectID, d.ScanJobID, d.FilePath, d.LineNumber,
-			redact.URLCredentials(d.DependencyName), d.DependencyType,
-			redact.URLCredentials(d.VersionSpecified), d.RiskLevel, redact.URLCredentials(d.RiskReason),
-			d.IsMalicious, redact.URLCredentials(d.KnownMaliciousMatch)); err != nil {
+			redact.Text(d.DependencyName), d.DependencyType,
+			redact.Text(d.VersionSpecified), d.RiskLevel, redact.Text(d.RiskReason),
+			d.IsMalicious, redact.Text(d.KnownMaliciousMatch)); err != nil {
 			return err
 		}
 	}

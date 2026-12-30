@@ -81,6 +81,20 @@ func NewLoginThrottle() *LoginThrottle {
 	return &LoginThrottle{entries: map[string]*attempts{}, now: time.Now}
 }
 
+// clientKey groups the addresses one client can choose between: an IPv6 host
+// usually has a whole /64 to itself.
+func clientKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	if addr = addr.Unmap(); addr.Is4() {
+		return addr.String()
+	}
+	prefix, _ := addr.Prefix(64)
+	return prefix.String()
+}
+
 func pairKey(ip, username string) string {
 	return "user\x00" + ip + "\x00" + strings.ToLower(username)
 }
@@ -98,6 +112,7 @@ func (t *LoginThrottle) entry(key string, now time.Time) *attempts {
 // requests cannot slip past the limit. When ok is false, retryAfter says how
 // long to wait.
 func (t *LoginThrottle) Reserve(ip, username string) (retryAfter time.Duration, ok bool) {
+	ip = clientKey(ip)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
@@ -125,6 +140,7 @@ func (t *LoginThrottle) Reserve(ip, username string) (retryAfter time.Duration, 
 
 // Succeeded gives back the attempt reserved for a correct password.
 func (t *LoginThrottle) Succeeded(ip, username string) {
+	ip = clientKey(ip)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.entries, pairKey(ip, username))
