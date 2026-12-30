@@ -132,6 +132,23 @@ func (db *DB) RunMigrations() error {
 			name: "022_redact_stored_secrets",
 			run:  redactStoredSecrets,
 		},
+		{
+			name: "023_create_external_source_findings",
+			sql:  createExternalSourceFindingsTable(db.Type),
+		},
+		{
+			name: "024_create_external_source_allowlist",
+			run:  createExternalSourceAllowlist,
+		},
+		{
+			name: "025_add_scan_type_to_scan_jobs",
+			sql:  addColumn(db.Type, "scan_jobs", "scan_type TEXT NOT NULL DEFAULT 'standard'"),
+		},
+		{
+			// Source URLs saved by the first version could carry credentials.
+			name: "026_redact_external_sources",
+			run:  redactExternalSources,
+		},
 	}
 
 	applied, err := db.appliedMigrations()
@@ -561,9 +578,57 @@ CREATE TABLE IF NOT EXISTS external_source_allowlist (
 )`, serial, ts)
 }
 
-func addScanTypeToScanJobs(dbType string) string {
-	if dbType == "postgres" {
-		return `ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS scan_type TEXT NOT NULL DEFAULT 'standard'`
+// Hosts that external source scans trust until an administrator removes them.
+var defaultAllowedHosts = [][2]string{
+	{"code.mia.gov.az", "Internal code repository"},
+	{"repo.mia.gov.az", "Internal package repository"},
+	{"git.mia.gov.az", "Internal Git server"},
+}
+
+// createExternalSourceAllowlist creates the table and, once, fills it.
+func createExternalSourceAllowlist(db *DB) error {
+	if _, err := db.Exec(createExternalSourceAllowlistTable(db.Type)); err != nil {
+		return err
 	}
-	return `ALTER TABLE scan_jobs ADD COLUMN scan_type TEXT NOT NULL DEFAULT 'standard'`
+	for _, host := range defaultAllowedHosts {
+		if _, err := db.Exec(db.Rebind(`INSERT INTO external_source_allowlist (host, label) VALUES (?, ?)
+			ON CONFLICT (host) DO NOTHING`), host[0], host[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func redactExternalSources(db *DB) error {
+	type source struct {
+		id                 int64
+		url, owner, reason string
+	}
+	rows, err := db.Query("SELECT id, source_url, owner, risk_reason FROM external_source_findings")
+	if err != nil {
+		return err
+	}
+	var changed []source
+	for rows.Next() {
+		var s source
+		if err := rows.Scan(&s.id, &s.url, &s.owner, &s.reason); err != nil {
+			rows.Close()
+			return err
+		}
+		clean := source{s.id, redact.Text(s.url), redact.Text(s.owner), redact.Text(s.reason)}
+		if clean != s {
+			changed = append(changed, clean)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, s := range changed {
+		if _, err := db.Exec(db.Rebind("UPDATE external_source_findings SET source_url = ?, owner = ?, risk_reason = ? WHERE id = ?"),
+			s.url, s.owner, s.reason, s.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

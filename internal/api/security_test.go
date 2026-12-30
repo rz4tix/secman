@@ -289,6 +289,8 @@ func TestRouteAuthorization(t *testing.T) {
 		"GET /api/v1/projects", "GET /api/v1/projects/{id}", "GET /api/v1/projects/{id}/branches",
 		"GET /api/v1/projects/{id}/findings", "GET /api/v1/projects/{id}/dependencies",
 		"GET /api/v1/scan-jobs", "GET /api/v1/scan-jobs/{id}", "GET /api/v1/findings", "GET /api/v1/dependencies",
+		"GET /api/v1/external-source/findings", "GET /api/v1/external-source/projects/{id}/findings",
+		"GET /api/v1/external-source/allowlist", "GET /api/v1/external-source/export",
 	}
 
 	h := newHarness(t)
@@ -320,8 +322,8 @@ func TestRouteAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if adminOnly != 25 {
-		t.Errorf("admin-only routes = %d, want 25; classify any new route above", adminOnly)
+	if adminOnly != 29 {
+		t.Errorf("admin-only routes = %d, want 29; classify any new route above", adminOnly)
 	}
 }
 

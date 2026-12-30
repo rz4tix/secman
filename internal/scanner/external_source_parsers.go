@@ -1,742 +1,423 @@
 package scanner
 
 import (
-"bufio"
-"fmt"
-"log"
-"regexp"
-"strings"
-
-"github.com/rz4tix/secman/internal/models"
+	"encoding/json"
+	"fmt"
+	"path"
+	"regexp"
+	"strings"
 )
 
-// --- go.mod parser ---
-
-func (s *ExternalSourceScanner) scanGoMod(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-lines := strings.Split(string(content), "\n")
-inReplace := false
-for lineNum, line := range lines {
-trimmed := strings.TrimSpace(line)
-if strings.HasPrefix(trimmed, "replace (") {
-inReplace = true
-continue
-}
-if inReplace && trimmed == ")" {
-inReplace = false
-continue
-}
-if strings.HasPrefix(trimmed, "replace ") && !strings.HasPrefix(trimmed, "replace (") {
-s.checkReplaceLine(projectID, jobID, filePath, branch, trimmed, lineNum+1, &findings)
-continue
-}
-if inReplace {
-s.checkReplaceLine(projectID, jobID, filePath, branch, trimmed, lineNum+1, &findings)
-continue
-}
-if strings.HasPrefix(trimmed, "require ") || strings.HasPrefix(trimmed, "require (") || trimmed == "" || strings.HasPrefix(trimmed, "//") || trimmed == "(" || trimmed == ")" || strings.HasPrefix(trimmed, "go ") {
-continue
-}
-parts := strings.Fields(trimmed)
-if len(parts) >= 1 {
-modPath := parts[0]
-if strings.Contains(modPath, ".") && !strings.Contains(modPath, "golang.org") {
-f := s.checkExternalModule(projectID, jobID, filePath, branch, modPath, lineNum+1)
-if f != nil {
-findings = append(findings, *f)
-}
-}
-}
-}
-return findings
-}
-
-func (s *ExternalSourceScanner) checkReplaceLine(projectID, jobID int64, filePath, branch, line string, lineNum int, findings *[]models.ExternalSourceFinding) {
-parts := strings.Split(line, "=>")
-if len(parts) != 2 {
-return
-}
-replacement := strings.TrimSpace(parts[1])
-if strings.HasPrefix(replacement, "./") || strings.HasPrefix(replacement, "../") {
-return
-}
-modPart := strings.Fields(replacement)
-if len(modPart) == 0 {
-return
-}
-modPath := modPart[0]
-fields := strings.Fields(replacement)
-if len(fields) >= 2 {
-version := fields[1]
-if strings.HasPrefix(version, "http") || strings.HasPrefix(version, "git@") || strings.HasPrefix(version, "git://") {
-domain := extractDomain(version)
-if s.isAllowed(domain) || s.isTrustedRegistry(domain) || s.isDevEnv(domain) {
-return
-}
-owner := extractOwnerFromURL(version)
-*findings = append(*findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum, version, owner, "git_direct", "high", "go.mod replace directive points to external git repository"))
-return
-}
-}
-domain := extractDomain(modPath)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerWithoutDomain(modPath)
-*findings = append(*findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum, modPath, owner, "git_indirect", "medium", "External module referenced via go.mod replace: "+modPath))
-}
-}
-
-func (s *ExternalSourceScanner) checkExternalModule(projectID, jobID int64, filePath, branch, modPath string, lineNum int) *models.ExternalSourceFinding {
-domain := extractDomain(modPath)
-if domain == "" || s.isAllowed(domain) || s.isTrustedRegistry(domain) || s.isDevEnv(domain) {
-return nil
-}
-owner := extractOwnerWithoutDomain(modPath)
-if owner == "" {
-owner = domain
-}
-return s.makeFinding(projectID, jobID, filePath, branch, lineNum, modPath, owner, "git_indirect", "medium", fmt.Sprintf("External module '%s' from %s is outside internal registries", modPath, domain))
-}
-
-// --- go.sum parser ---
-
-func (s *ExternalSourceScanner) scanGoSum(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-lines := strings.Split(string(content), "\n")
-for lineNum, line := range lines {
-trimmed := strings.TrimSpace(line)
-if trimmed == "" {
-continue
-}
-parts := strings.Fields(trimmed)
-if len(parts) >= 1 {
-modPath := parts[0]
-if strings.Contains(modPath, ".") && !strings.Contains(modPath, "golang.org") {
-domain := extractDomain(modPath)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerWithoutDomain(modPath)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, modPath, owner, "git_indirect", "medium", fmt.Sprintf("External module in go.sum from %s", domain)))
-}
-}
-}
-}
-return findings
-}
-
-// --- package.json parser ---
-
-func (s *ExternalSourceScanner) scanPackageJSON(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-lines := strings.Split(string(content), "\n")
-for lineNum, line := range lines {
-trimmed := strings.TrimSpace(line)
-if !strings.Contains(trimmed, "\": \"") && !strings.Contains(trimmed, "\":\"") {
-continue
-}
-if strings.Contains(trimmed, "git+") || strings.Contains(trimmed, "git://") || strings.Contains(trimmed, "github:") || strings.Contains(trimmed, "bitbucket:") || strings.Contains(trimmed, "gitlab:") {
-parts := strings.SplitN(trimmed, "\"", 5)
-if len(parts) >= 4 {
-pkgName := parts[1]
-version := parts[3]
-domain := extractDomain(version)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(version)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, version, owner, "git_direct", "high", fmt.Sprintf("Package '%s' installed directly from git: %s", pkgName, version)))
-}
-}
-}
-}
-return findings
-}
-
-// --- package-lock.json / yarn.lock parser ---
-
-func (s *ExternalSourceScanner) scanPackageLock(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-lines := strings.Split(string(content), "\n")
-for lineNum, line := range lines {
-trimmed := strings.TrimSpace(line)
-if strings.Contains(trimmed, "\"resolved\"") || strings.Contains(trimmed, "\"resolved\":") {
-parts := strings.SplitN(trimmed, "\"", 5)
-for _, p := range parts {
-if strings.HasPrefix(p, "http") || strings.HasPrefix(p, "git+") || strings.HasPrefix(p, "git@") {
-domain := extractDomain(p)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(p)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, p, owner, "git_indirect", "medium", fmt.Sprintf("Package resolved from external source: %s", p)))
-}
-break
-}
-}
-_ = parts
-}
-if strings.Contains(trimmed, "resolved \"") {
-start := strings.Index(trimmed, "resolved \"")
-if start >= 0 {
-rest := trimmed[start+9:]
-end := strings.Index(rest, "\"")
-if end >= 0 {
-val := rest[:end]
-if strings.HasPrefix(val, "http") || strings.HasPrefix(val, "git") {
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(val)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, val, owner, "git_indirect", "medium", fmt.Sprintf("Yarn dependency from external: %s", val)))
-}
-}
-}
-}
-}
-}
-return findings
-}
-
-// --- .gitmodules parser ---
-
-func (s *ExternalSourceScanner) scanGitmodules(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-lineNum := 0
-for scan.Scan() {
-lineNum++
-trimmed := strings.TrimSpace(scan.Text())
-if strings.HasPrefix(trimmed, "url") || strings.HasPrefix(trimmed, "url =") {
-parts := strings.SplitN(trimmed, "=", 2)
-if len(parts) == 2 {
-val := strings.TrimSpace(parts[1])
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(val)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum, val, owner, "git_direct", "high", "Git submodule points to external repository"))
-}
-}
-}
-}
-return findings
-}
-
-// --- .npmrc parser ---
-
-func (s *ExternalSourceScanner) scanNpmrc(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-continue
-}
-if strings.Contains(line, "registry=") || strings.Contains(line, "//registry.") {
-parts := strings.SplitN(line, "=", 2)
-if len(parts) == 2 {
-val := strings.TrimSpace(parts[1])
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, val, domain, "registry", "medium", fmt.Sprintf("Custom npm registry configured: %s", val)))
-}
-}
-}
-}
-return findings
-}
-
-// --- pip.conf / pip.ini parser ---
-
-func (s *ExternalSourceScanner) scanPipConf(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-continue
-}
-if strings.Contains(line, "index-url") || strings.Contains(line, "index-url ") {
-parts := strings.SplitN(line, "=", 2)
-if len(parts) == 2 {
-val := strings.TrimSpace(parts[1])
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, val, domain, "registry", "medium", fmt.Sprintf("Custom PyPI index: %s", val)))
-}
-}
-}
-}
-return findings
-}
-
-// --- requirements*.txt parser ---
-
-func (s *ExternalSourceScanner) scanRequirements(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if line == "" || strings.HasPrefix(line, "#") {
-continue
-}
-if strings.HasPrefix(line, "-e ") || strings.HasPrefix(line, "--editable ") {
-if strings.Contains(line, "git+") || strings.Contains(line, "http") || strings.Contains(line, "git@") {
-urls := extractURLs(line)
-for _, u := range urls {
-domain := extractDomain(u)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(u)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, u, owner, "git_direct", "high", "Package installed directly from VCS URL"))
-}
-}
-}
-continue
-}
-if strings.HasPrefix(line, "--extra-index-url") || strings.HasPrefix(line, "-i ") {
-urls := extractURLs(line)
-for _, u := range urls {
-domain := extractDomain(u)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, u, domain, "registry", "medium", fmt.Sprintf("Extra PyPI index: %s", u)))
-}
-}
-continue
-}
-if strings.Contains(line, "git+") || strings.Contains(line, "git@") {
-urls := extractURLs(line)
-for _, u := range urls {
-domain := extractDomain(u)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(u)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, u, owner, "git_direct", "high", "Requirement from git repository"))
-}
-}
-}
-}
-return findings
-}
-
-// --- pyproject.toml parser ---
-
-func (s *ExternalSourceScanner) scanPyprojectToml(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-inSources := false
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if strings.HasPrefix(line, "[[tool.poetry.source]]") {
-inSources = true
-continue
-}
-if inSources {
-if strings.HasPrefix(line, "[[") || strings.HasPrefix(line, "[tool.") {
-inSources = false
-continue
-}
-if strings.HasPrefix(line, "url") || strings.HasPrefix(line, "url =") {
-parts := strings.SplitN(line, "=", 2)
-if len(parts) == 2 {
-val := strings.Trim(strings.TrimSpace(parts[1]), "'\"")
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, val, domain, "registry", "medium", fmt.Sprintf("Poetry source points to external: %s", val)))
-}
-}
-}
-}
-if strings.Contains(line, "git = ") || strings.Contains(line, "git=") {
-parts := strings.SplitN(line, "=", 2)
-if len(parts) == 2 {
-val := strings.Trim(strings.TrimSpace(parts[1]), "'\"")
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(val)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, val, owner, "git_direct", "high", "Poetry dependency from git: "+val))
-}
-}
-}
-}
-return findings
-}
-
-// --- composer.json parser ---
-
-func (s *ExternalSourceScanner) scanComposerJSON(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-if !strings.Contains(string(content), "\"repositories\"") {
-return nil
-}
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if strings.Contains(line, "\"url\"") || strings.Contains(line, "\"url\":") {
-parts := strings.SplitN(line, "\"", 5)
-for _, p := range parts {
-if strings.HasPrefix(p, "http") || strings.HasPrefix(p, "git@") || strings.HasPrefix(p, "git:") {
-domain := extractDomain(p)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(p)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, p, owner, "git_direct", "medium", fmt.Sprintf("Composer repository URL: %s", p)))
-}
-break
-}
-}
-_ = parts
-}
-}
-return findings
-}
-
-// --- nuget.config parser ---
-
-func (s *ExternalSourceScanner) scanNugetConfig(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if strings.Contains(line, "<add ") && strings.Contains(line, "key=") && strings.Contains(line, "value=") {
-val := extractXMLAttr(line, "value")
-if val != "" && (strings.HasPrefix(val, "http") || strings.HasPrefix(val, "https://")) {
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, val, domain, "registry", "medium", fmt.Sprintf("Custom NuGet package source: %s", val)))
-}
-}
-}
-}
-return findings
-}
-
-// --- pom.xml parser ---
-
-func (s *ExternalSourceScanner) scanPomXML(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-inRepos := false
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if strings.Contains(line, "<repositories>") {
-inRepos = true
-continue
-}
-if strings.Contains(line, "</repositories>") {
-inRepos = false
-continue
-}
-if inRepos && strings.Contains(line, "<url>") {
-val := extractXMLValue(line, "url")
-if val != "" {
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, val, domain, "registry", "medium", fmt.Sprintf("Maven repository: %s", val)))
-}
-}
-}
-}
-return findings
-}
-
-// --- Gradle parser ---
-
-func (s *ExternalSourceScanner) scanGradle(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if strings.Contains(line, "maven") && strings.Contains(line, "url") {
-idx := strings.Index(line, "url")
-if idx >= 0 {
-rest := line[idx+3:]
-start := strings.IndexAny(rest, "'\"")
-if start >= 0 {
-end := strings.IndexAny(rest[start+1:], "'\"")
-if end >= 0 {
-val := rest[start+1 : start+1+end]
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, val, domain, "registry", "medium", fmt.Sprintf("Gradle repository URL: %s", val)))
-}
-}
-}
-}
-}
-}
-return findings
-}
-
-// --- .csproj parser ---
-
-func (s *ExternalSourceScanner) scanCsproj(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-scan := bufio.NewScanner(strings.NewReader(string(content)))
-for scan.Scan() {
-line := strings.TrimSpace(scan.Text())
-if strings.Contains(line, "PackageReference Include=") {
-name := extractXMLAttr(line, "Include")
-version := extractXMLAttr(line, "Version")
-if name != "" && version != "" {
-source := extractXMLAttr(line, "Source")
-if source != "" {
-domain := extractDomain(source)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, 0, source, domain, "registry", "medium", fmt.Sprintf("NuGet package %s from custom source: %s", name, source)))
-}
-}
-}
-}
-}
-return findings
-}
-
-// --- Dockerfile parser ---
-
-func isOfficialDockerImage(image string) bool {
-image = strings.TrimSpace(image)
-if strings.HasPrefix(image, "#") {
-return false
-}
-if idx := strings.LastIndex(image, ":"); idx >= 0 {
-image = image[:idx]
-}
-if strings.Contains(image, "/") {
-parts := strings.SplitN(image, "/", 2)
-first := parts[0]
-if strings.Contains(first, ".") {
-return false
-}
-if first == "library" {
-return true
-}
-return true
-}
-return true
-}
-
-func (s *ExternalSourceScanner) scanDockerfile(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-lines := strings.Split(string(content), "\n")
-downloadRe := regexp.MustCompile(`(?i)(?:curl|wget)(?:\s+[^\|]*)?\s*\|\s*(?:sh|bash)`)
-for lineNum, line := range lines {
-trimmed := strings.TrimSpace(line)
-if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-continue
-}
-upper := strings.ToUpper(trimmed)
-if strings.HasPrefix(upper, "FROM ") {
-image := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "FROM "), "from "))
-if strings.Contains(image, "/") || strings.Contains(image, ".") {
-domain := extractDomain(image)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) && !isOfficialDockerImage(image) {
-owner := extractOwnerFromURL(image)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, image, owner, "docker", "medium", fmt.Sprintf("Docker image FROM external registry: %s", image)))
-}
-}
-continue
-}
-if strings.HasPrefix(upper, "ADD ") && strings.Contains(trimmed, "--from=") {
-start := strings.Index(trimmed, "--from=")
-if start >= 0 {
-rest := trimmed[start+7:]
-end := strings.IndexAny(rest, " \t")
-fromVal := rest
-if end >= 0 {
-fromVal = rest[:end]
-}
-if strings.Contains(fromVal, ".") || strings.Contains(fromVal, "/") {
-domain := extractDomain(fromVal)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(fromVal)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, fromVal, owner, "docker", "high", fmt.Sprintf("ADD --from points to external image: %s", fromVal)))
-}
-}
-}
-continue
-}
-if strings.Contains(trimmed, "curl") || strings.Contains(trimmed, "wget") || strings.Contains(trimmed, "git clone") {
-if downloadRe.MatchString(trimmed) {
-urls := extractURLs(trimmed)
-for _, u := range urls {
-domain := extractDomain(u)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(u)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, u, owner, "script_download", "high", "Remote script downloaded and executed (curl|sh)"))
-}
-}
-continue
-}
-if strings.Contains(trimmed, "git clone") {
-parts := strings.Fields(trimmed)
-for i, part := range parts {
-if part == "clone" && i+1 < len(parts) {
-urlCandidate := strings.Trim(parts[i+1], "'\"")
-domain := extractDomain(urlCandidate)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(urlCandidate)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, urlCandidate, owner, "git_direct", "high", "git clone fetches code from external repository at build time"))
-}
-break
-}
-}
-continue
-}
-urls := extractURLs(trimmed)
-for _, u := range urls {
-domain := extractDomain(u)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(u)
-alreadyFound := false
-for _, f := range findings {
-if f.SourceURL == u {
-alreadyFound = true
-break
-}
-}
-if !alreadyFound {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, u, owner, "script_download", "medium", "External resource downloaded at build time"))
-}
-}
-}
-}
-}
-return findings
-}
-
-// --- .gitlab-ci.yml parser ---
-
-func (s *ExternalSourceScanner) scanGitlabCI(projectID, jobID int64, filePath, branch string, content []byte) []models.ExternalSourceFinding {
-var findings []models.ExternalSourceFinding
-lines := strings.Split(string(content), "\n")
-pipeRe := regexp.MustCompile(`(?i)(?:curl|wget)(?:\s+[^\|]*)?\s*\|\s*(?:sh|bash)`)
-for lineNum, line := range lines {
-trimmed := strings.TrimSpace(line)
-if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-continue
-}
-if strings.Contains(trimmed, "include:remote") || strings.Contains(trimmed, "include: remote") {
-if idx := strings.Index(trimmed, "http"); idx >= 0 {
-rest := trimmed[idx:]
-end := strings.IndexAny(rest, " \t#")
-if end > 0 {
-rest = rest[:end]
-}
-rest = strings.Trim(rest, "'\"")
-domain := extractDomain(rest)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(rest)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, rest, owner, "ci_include", "high", "External CI configuration included from remote URL"))
-}
-}
-continue
-}
-if strings.Contains(trimmed, "remote:") && strings.Contains(trimmed, "http") {
-if idx := strings.Index(trimmed, "http"); idx >= 0 {
-rest := trimmed[idx:]
-end := strings.IndexAny(rest, " \t#,}")
-if end > 0 {
-rest = rest[:end]
-}
-rest = strings.Trim(rest, "'\"")
-domain := extractDomain(rest)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(rest)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, rest, owner, "ci_include", "high", "External CI template included from remote URL"))
-}
-}
-continue
-}
-if strings.HasPrefix(trimmed, "image:") || strings.HasPrefix(trimmed, "- image:") {
-val := strings.TrimSpace(strings.TrimPrefix(trimmed, "image:"))
-val = strings.TrimSpace(strings.TrimPrefix(val, "- image:"))
-val = strings.Trim(val, "'\" ")
-if val != "" && (strings.Contains(val, "/") || strings.Contains(val, ".")) {
-domain := extractDomain(val)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) && !isOfficialDockerImage(val) {
-owner := extractOwnerFromURL(val)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, val, owner, "docker", "medium", "CI job uses image from external registry"))
-}
-}
-continue
-}
-if strings.Contains(trimmed, "curl") || strings.Contains(trimmed, "wget") || strings.Contains(trimmed, "git clone") {
-if pipeRe.MatchString(trimmed) {
-urls := extractURLs(trimmed)
-for _, u := range urls {
-domain := extractDomain(u)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(u)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, u, owner, "script_download", "high", "CI script downloads and executes remote script"))
-}
-}
-}
-if strings.Contains(trimmed, "git clone") {
-parts := strings.Fields(trimmed)
-for i, part := range parts {
-if part == "clone" && i+1 < len(parts) {
-urlCandidate := strings.Trim(parts[i+1], "'\"")
-domain := extractDomain(urlCandidate)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(urlCandidate)
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, urlCandidate, owner, "git_direct", "high", "CI script clones external repository"))
-}
-break
-}
-}
-}
-urls := extractURLs(trimmed)
-for _, u := range urls {
-domain := extractDomain(u)
-if domain != "" && !s.isAllowed(domain) && !s.isTrustedRegistry(domain) && !s.isDevEnv(domain) {
-owner := extractOwnerFromURL(u)
-alreadyFound := false
-for _, f := range findings {
-if f.SourceURL == u {
-alreadyFound = true
-break
-}
-}
-if !alreadyFound {
-findings = append(findings, *s.makeFinding(projectID, jobID, filePath, branch, lineNum+1, u, owner, "script_download", "medium", "CI script downloads from external URL"))
-}
-}
-}
-}
-}
-return findings
-}
-
-// --- Database helpers ---
-
-func (s *ExternalSourceScanner) InsertExternalSourceFindings(findings []models.ExternalSourceFinding) error {
-if len(findings) == 0 {
-return nil
-}
-for _, f := range findings {
-var err error
-if s.db.Type == "postgres" {
-_, err = s.db.Exec(
-`INSERT INTO external_source_findings
-(project_id, scan_job_id, branch, file_path, line_number, source_url, owner, source_type, risk_level, risk_reason, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)
-ON CONFLICT DO NOTHING`,
-f.ProjectID, f.ScanJobID, f.Branch, f.FilePath, f.LineNumber,
-f.SourceURL, f.Owner, f.SourceType, f.RiskLevel, f.RiskReason,
+var (
+	sourceAddress = regexp.MustCompile(`(?:git\+https?://|git\+ssh://|https?://|git://|ssh://|git@)[^\s"'<>]+`)
+	pipedToShell  = regexp.MustCompile(`(?i)(?:curl|wget)(?:\s+[^|]*)?\s*\|\s*(?:sh|bash)\b`)
 )
-} else {
-_, err = s.db.Exec(
-`INSERT OR IGNORE INTO external_source_findings
-(project_id, scan_job_id, branch, file_path, line_number, source_url, owner, source_type, risk_level, risk_reason, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-f.ProjectID, f.ScanJobID, f.Branch, f.FilePath, f.LineNumber,
-f.SourceURL, f.Owner, f.SourceType, f.RiskLevel, f.RiskReason,
-)
-}
-if err != nil {
-log.Printf("[ExtSource] Error inserting finding: %v", err)
-}
-}
-return nil
+
+func extractURLs(line string) []string {
+	var urls []string
+	for _, m := range sourceAddress.FindAllString(line, -1) {
+		urls = append(urls, strings.TrimRight(m, `.,;:)]}"'`))
+	}
+	return urls
 }
 
-func (s *ExternalSourceScanner) DeleteFindingsByJob(jobID int64) error {
-var err error
-if s.db.Type == "postgres" {
-_, err = s.db.Exec("DELETE FROM external_source_findings WHERE scan_job_id = $1", jobID)
-} else {
-_, err = s.db.Exec("DELETE FROM external_source_findings WHERE scan_job_id = ?", jobID)
-}
-return err
+// parse reads one file for external sources, according to its name.
+func (e *externalScan) parse(content []byte) {
+	name := strings.ToLower(path.Base(e.file))
+	lines := splitLines(content)
+	switch {
+	case name == "go.mod":
+		e.goMod(lines)
+	case name == "go.sum":
+		e.goSum(lines)
+	case name == "package.json":
+		e.packageJSON(content, lines)
+	case name == "package-lock.json" || name == "yarn.lock":
+		e.lockFile(lines)
+	case name == "dockerfile" || strings.HasPrefix(name, "dockerfile."):
+		e.dockerfile(lines)
+	case name == ".gitlab-ci.yml" || name == ".gitlab-ci.yaml":
+		e.gitlabCI(lines)
+	case name == ".gitmodules":
+		e.gitModules(lines)
+	case name == ".npmrc":
+		e.npmrc(lines)
+	case name == "pip.conf" || name == "pip.ini":
+		e.pipConf(lines)
+	case name == "composer.json":
+		e.composerJSON(content, lines)
+	case name == "nuget.config":
+		e.nugetConfig(lines)
+	case name == "pom.xml":
+		e.pomXML(lines)
+	case strings.HasSuffix(name, ".gradle") || strings.HasSuffix(name, ".gradle.kts"):
+		e.gradle(lines)
+	case strings.HasPrefix(name, "requirements") && strings.HasSuffix(name, ".txt"):
+		e.requirements(lines)
+	case name == "pyproject.toml":
+		e.pyproject(lines)
+	case strings.HasSuffix(name, ".csproj"):
+		e.csproj(lines)
+	}
 }
 
+// --- Go ---
+
+func (e *externalScan) goModule(line int, module, reason string) {
+	if !strings.Contains(module, ".") {
+		return
+	}
+	host, ok := e.external(module)
+	if !ok {
+		return
+	}
+	owner := extractOwner(module)
+	if owner == "" {
+		owner = host
+	}
+	e.report(line, module, owner, "git_indirect", "medium", fmt.Sprintf(reason, host))
+}
+
+func (e *externalScan) goMod(lines []string) {
+	block := ""
+	for i, line := range lines {
+		line, _, _ = strings.Cut(line, "//")
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		directive := block
+		switch {
+		case block != "" && fields[0] == ")":
+			block = ""
+			continue
+		case block == "":
+			directive = fields[0]
+			fields = fields[1:]
+			if len(fields) == 1 && fields[0] == "(" {
+				block = directive
+				continue
+			}
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		switch directive {
+		case "require":
+			e.goModule(i+1, fields[0], "External module from %s, which is outside the internal registries")
+		case "replace":
+			e.goReplace(i+1, strings.Join(fields, " "))
+		}
+	}
+}
+
+// goReplace reads "old [version] => new [version]".
+func (e *externalScan) goReplace(line int, rule string) {
+	_, replacement, ok := strings.Cut(rule, "=>")
+	fields := strings.Fields(replacement)
+	if !ok || len(fields) == 0 || strings.HasPrefix(fields[0], ".") || strings.HasPrefix(fields[0], "/") {
+		return
+	}
+	if len(fields) >= 2 && len(extractURLs(fields[1])) > 0 {
+		if _, ok := e.external(fields[1]); ok {
+			e.report(line, fields[1], extractOwner(fields[1]), "git_direct", "high", "go.mod replace directive points to an external git repository")
+		}
+		return
+	}
+	e.goModule(line, fields[0], "go.mod replace directive brings in a module from %s")
+}
+
+func (e *externalScan) goSum(lines []string) {
+	for i, line := range lines {
+		if fields := strings.Fields(line); len(fields) == 3 {
+			e.goModule(i+1, fields[0], "External module in go.sum from %s")
+		}
+	}
+}
+
+// --- JavaScript ---
+
+// lineOf returns the number of the first line holding text, or 0.
+func lineOf(lines []string, text string) int {
+	for i, line := range lines {
+		if strings.Contains(line, text) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// packageJSON reads the dependency sections only: the other addresses in a
+// package.json describe the project itself.
+func (e *externalScan) packageJSON(content []byte, lines []string) {
+	var manifest struct {
+		Dependencies         map[string]any `json:"dependencies"`
+		DevDependencies      map[string]any `json:"devDependencies"`
+		OptionalDependencies map[string]any `json:"optionalDependencies"`
+		PeerDependencies     map[string]any `json:"peerDependencies"`
+	}
+	if json.Unmarshal(content, &manifest) != nil {
+		return
+	}
+	for _, section := range []map[string]any{manifest.Dependencies, manifest.DevDependencies, manifest.OptionalDependencies, manifest.PeerDependencies} {
+		for name, value := range section {
+			version, ok := value.(string)
+			if !ok || !installedFromSource("npm", version) {
+				continue
+			}
+			address := version
+			if npmRepositoryShorthand.MatchString(version) {
+				address = "github:" + version
+			}
+			if _, ok := e.external(address); ok {
+				e.report(lineOf(lines, `"`+name+`"`), version, extractOwner(address), "git_direct", "high",
+					fmt.Sprintf("Package '%s' is installed directly from a repository or URL", name))
+			}
+		}
+	}
+}
+
+func (e *externalScan) lockFile(lines []string) {
+	for i, line := range lines {
+		// "resolved": "https://…" in package-lock.json, resolved "https://…" in yarn.lock
+		if !strings.Contains(line, `"resolved"`) && !strings.HasPrefix(strings.TrimSpace(line), "resolved ") {
+			continue
+		}
+		for _, address := range extractURLs(line) {
+			if _, ok := e.external(address); ok {
+				e.report(i+1, address, extractOwner(address), "git_indirect", "medium", "Package resolved from an external source: "+address)
+			}
+		}
+	}
+}
+
+func (e *externalScan) npmrc(lines []string) {
+	for i, line := range lines {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		key = strings.TrimSpace(key)
+		// Only registry settings. Other lines hold tokens and passwords.
+		if !ok || (key != "registry" && !strings.HasSuffix(key, ":registry")) {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if host, ok := e.external(value); ok {
+			e.report(i+1, value, host, "registry", "medium", "Custom npm registry configured: "+value)
+		}
+	}
+}
+
+// --- Git submodules ---
+
+func (e *externalScan) gitModules(lines []string) {
+	for i, line := range lines {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(key) != "url" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if _, ok := e.external(value); ok {
+			e.report(i+1, value, extractOwner(value), "git_direct", "high", "Git submodule points to an external repository")
+		}
+	}
+}
+
+// --- Python ---
+
+// addresses reports each external address on a line.
+func (e *externalScan) addresses(line int, text, sourceType, risk, reason string) {
+	for _, address := range extractURLs(text) {
+		if host, ok := e.external(address); ok {
+			owner := extractOwner(address)
+			if sourceType == "registry" {
+				owner = host
+			}
+			e.report(line, address, owner, sourceType, risk, reason)
+		}
+	}
+}
+
+func isIndexOption(line string) bool {
+	for _, option := range []string{"--index-url", "--extra-index-url", "--find-links", "-i ", "-f "} {
+		if strings.HasPrefix(line, option) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *externalScan) requirements(lines []string) {
+	for i, line := range lines {
+		line, _, _ = strings.Cut(line, " #")
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "#"):
+		case isIndexOption(line):
+			e.addresses(i+1, line, "registry", "medium", "Extra Python package index")
+		default:
+			e.addresses(i+1, line, "git_direct", "high", "Requirement installed directly from a repository or URL")
+		}
+	}
+}
+
+func (e *externalScan) pipConf(lines []string) {
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || !strings.Contains(line, "index-url") {
+			continue
+		}
+		e.addresses(i+1, line, "registry", "medium", "Custom Python package index")
+	}
+}
+
+func (e *externalScan) pyproject(lines []string) {
+	inSource := false
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "#"):
+		case strings.HasPrefix(line, "["):
+			inSource = strings.HasPrefix(line, "[[tool.poetry.source]]")
+		case inSource && strings.HasPrefix(line, "url"):
+			e.addresses(i+1, line, "registry", "medium", "Poetry source points to an external index")
+		case strings.Contains(line, "git+") || strings.Contains(line, "git =") || strings.Contains(line, "git="):
+			e.addresses(i+1, line, "git_direct", "high", "Python dependency taken from a git repository")
+		}
+	}
+}
+
+// --- PHP ---
+
+func (e *externalScan) composerJSON(content []byte, lines []string) {
+	if !strings.Contains(string(content), `"repositories"`) {
+		return
+	}
+	for i, line := range lines {
+		if strings.Contains(line, `"url"`) {
+			e.addresses(i+1, line, "git_direct", "medium", "Composer repository outside the official registry")
+		}
+	}
+}
+
+// --- .NET ---
+
+func (e *externalScan) nugetConfig(lines []string) {
+	for i, line := range lines {
+		if strings.Contains(line, "<add ") && strings.Contains(line, "key=") {
+			e.addresses(i+1, extractXMLAttr(line, "value"), "registry", "medium", "Custom NuGet package source")
+		}
+	}
+}
+
+func (e *externalScan) csproj(lines []string) {
+	for i, line := range lines {
+		if !strings.Contains(line, "PackageReference Include=") {
+			continue
+		}
+		if source := extractXMLAttr(line, "Source"); source != "" {
+			e.addresses(i+1, source, "registry", "medium",
+				fmt.Sprintf("NuGet package %s from a custom source", extractXMLAttr(line, "Include")))
+		}
+	}
+}
+
+// --- Java ---
+
+func (e *externalScan) pomXML(lines []string) {
+	inRepositories := false
+	for i, line := range lines {
+		if strings.Contains(line, "<repositories>") || strings.Contains(line, "<pluginRepositories>") {
+			inRepositories = true
+		}
+		if inRepositories && strings.Contains(line, "<url>") {
+			e.addresses(i+1, extractXMLValue(line, "url"), "registry", "medium", "Maven repository outside the official registry")
+		}
+		if strings.Contains(line, "</repositories>") || strings.Contains(line, "</pluginRepositories>") {
+			inRepositories = false
+		}
+	}
+}
+
+func (e *externalScan) gradle(lines []string) {
+	for i, line := range lines {
+		if strings.Contains(line, "maven") && strings.Contains(line, "url") {
+			e.addresses(i+1, line, "registry", "medium", "Gradle repository outside the official registry")
+		}
+	}
+}
+
+// --- Containers and CI ---
+
+// hasRegistryHost reports whether an image names a registry rather than being
+// taken from Docker Hub.
+func hasRegistryHost(image string) bool {
+	first, _, ok := strings.Cut(image, "/")
+	return ok && (strings.ContainsAny(first, ".:") || first == "localhost")
+}
+
+func (e *externalScan) image(line int, image, risk, reason string) {
+	if !hasRegistryHost(image) {
+		return
+	}
+	if _, ok := e.external(image); ok {
+		e.report(line, image, extractOwner(image), "docker", risk, fmt.Sprintf("%s: %s", reason, image))
+	}
+}
+
+// commands reports what a shell command line downloads.
+func (e *externalScan) commands(line int, text, where string) {
+	switch {
+	case !strings.Contains(text, "curl") && !strings.Contains(text, "wget") && !strings.Contains(text, "git clone"):
+	case pipedToShell.MatchString(text):
+		e.addresses(line, text, "script_download", "high", where+" downloads a script and runs it")
+	case strings.Contains(text, "git clone"):
+		e.addresses(line, text, "git_direct", "high", where+" clones an external repository")
+	default:
+		e.addresses(line, text, "script_download", "medium", where+" downloads from an external address")
+	}
+}
+
+func (e *externalScan) dockerfile(lines []string) {
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(line, "#") {
+			continue
+		}
+		switch strings.ToUpper(fields[0]) {
+		case "FROM":
+			for _, field := range fields[1:] {
+				if !strings.HasPrefix(field, "--") {
+					e.image(i+1, field, "medium", "Docker image from an external registry")
+					break
+				}
+			}
+			continue
+		case "COPY", "ADD":
+			for _, field := range fields[1:] {
+				if image, ok := strings.CutPrefix(field, "--from="); ok {
+					e.image(i+1, image, "high", "Files copied from an external image")
+				}
+			}
+		}
+		e.commands(i+1, line, "The image build")
+	}
+}
+
+func (e *externalScan) gitlabCI(lines []string) {
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		item := strings.TrimSpace(strings.TrimPrefix(line, "- "))
+		if rest, ok := strings.CutPrefix(item, "image:"); ok {
+			e.image(i+1, strings.Trim(strings.TrimSpace(rest), `'"`), "medium", "CI job uses an image from an external registry")
+			continue
+		}
+		if strings.Contains(line, "remote:") {
+			e.addresses(i+1, line, "ci_include", "high", "CI configuration included from a remote address")
+			continue
+		}
+		e.commands(i+1, line, "A CI script")
+	}
+}

@@ -1,7 +1,9 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
+import PixelIcon from '../components/PixelIcon';
+import { errorMessage } from '../lib/format';
 
 export default function Login() {
   const [username, setUsername] = useState('');
@@ -10,6 +12,10 @@ export default function Login() {
   const { login } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    document.title = 'Sign in - SecMan';
+  }, []);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -22,9 +28,8 @@ export default function Login() {
       await login(username, password);
       addToast('Welcome back!', 'success');
       navigate('/dashboard');
-    } catch (err: any) {
-      const msg = err?.response?.data?.error || err?.message || 'Something went wrong';
-      addToast(msg, 'error');
+    } catch (err) {
+      addToast(errorMessage(err, 'Could not sign in'), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -37,10 +42,10 @@ export default function Login() {
 
       {/* Western decorations */}
       <div className="cowboy-figure">
-        <img src="/western/cowboy.png" alt="Cowboy" />
+        <img src="/western/cowboy.png" alt="" />
       </div>
       <div className="horse-figure">
-        <img src="/western/horse.png" alt="Horse" />
+        <img src="/western/horse.png" alt="" />
       </div>
 
       {/* Desert floor silhouette */}
@@ -48,7 +53,7 @@ export default function Login() {
 
       <div className="login-card">
         <div className="login-header">
-          <div className="login-logo">🔒</div>
+          <div className="login-logo"><PixelIcon name="star" size={48} /></div>
           <h1>SecMan</h1>
           <p>Security Scanner Dashboard</p>
         </div>
@@ -62,6 +67,7 @@ export default function Login() {
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="Enter your username"
+              autoComplete="username"
               autoFocus
             />
           </div>
@@ -73,6 +79,7 @@ export default function Login() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter your password"
+              autoComplete="current-password"
             />
           </div>
           <button type="submit" className="btn-primary" disabled={submitting}>
@@ -81,7 +88,7 @@ export default function Login() {
         </form>
 
         <div className="login-footer">
-          <p>🔫 Wanted: Zero Security Flaws</p>
+          <p>Wanted: Zero Security Flaws</p>
         </div>
       </div>
     </div>

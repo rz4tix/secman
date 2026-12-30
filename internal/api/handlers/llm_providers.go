@@ -9,6 +9,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,29 @@ import (
 
 // The most that is read of an LLM provider's answer.
 const maxLLMResponse = 1 << 20
+
+// The longest a provider can be given to answer, in seconds.
+const maxLLMTimeout = 600
+
+var apiVersionSegment = regexp.MustCompile(`^v[0-9]+(alpha[0-9]*|beta[0-9]*)?$`)
+
+// chatCompletionsURL completes a provider's endpoint. Providers document it
+// with and without the API version, and some with the whole path.
+func chatCompletionsURL(endpoint string) string {
+	base := strings.TrimSuffix(strings.TrimRight(endpoint, "/"), "/chat/completions")
+	if u, err := url.Parse(base); err == nil {
+		for _, segment := range strings.Split(u.Path, "/") {
+			if apiVersionSegment.MatchString(segment) {
+				return base + "/chat/completions"
+			}
+		}
+	}
+	return base + "/v1/chat/completions"
+}
+
+func validTimeout(timeout *int) bool {
+	return timeout == nil || (*timeout >= 1 && *timeout <= maxLLMTimeout)
+}
 
 // LLMProviderHandler handles CRUD for LLM providers.
 type LLMProviderHandler struct {
@@ -104,6 +129,10 @@ func (h *LLMProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := netguard.ValidateBaseURL(input.Endpoint); err != nil {
 		response.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !validTimeout(input.Timeout) {
+		response.WriteError(w, http.StatusBadRequest, "timeout must be between 1 and 600 seconds")
 		return
 	}
 	sealedKey, err := h.db.SealSecret(input.APIKey)
@@ -191,6 +220,10 @@ func (h *LLMProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := netguard.ValidateBaseURL(input.Endpoint); err != nil {
 		response.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !validTimeout(input.Timeout) {
+		response.WriteError(w, http.StatusBadRequest, "timeout must be between 1 and 600 seconds")
 		return
 	}
 
@@ -330,7 +363,7 @@ func (h *LLMProviderHandler) GenerateSummary(w http.ResponseWriter, r *http.Requ
 	// Fetch dependency findings for this project
 	rows, err := h.db.Query(h.p(
 		`SELECT dependency_name, dependency_type, version_specified, risk_level, risk_reason, is_malicious
-		 FROM dependency_findings WHERE project_id = ? ORDER BY risk_level DESC LIMIT 50`),
+		 FROM dependency_findings WHERE project_id = ? ORDER BY `+rankSQL("risk_level")+`, dependency_name LIMIT 50`),
 		projectID,
 	)
 	if err != nil {
@@ -381,7 +414,7 @@ Dependencies found:
 		}
 	}
 
-	prompt += `\n---\nProvide a brief, actionable summary in plain text (no markdown). Include the most critical findings and recommend specific actions.`
+	prompt += "\n---\nProvide a brief, actionable summary in plain text (no markdown). Include the most critical findings and recommend specific actions."
 
 	// Call the LLM provider with TLS configuration. Loopback is allowed because a
 	// local model server is a normal setup.
@@ -408,7 +441,7 @@ Dependencies found:
 	}
 
 	bodyBytes, _ := json.Marshal(requestBody)
-	req, err := http.NewRequestWithContext(r.Context(), "POST", provider.Endpoint+"/v1/chat/completions", bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(r.Context(), "POST", chatCompletionsURL(provider.Endpoint), bytes.NewReader(bodyBytes))
 	if err != nil {
 		response.WriteError(w, http.StatusInternalServerError, "failed to create LLM request")
 		return

@@ -15,27 +15,37 @@ type GitLabGroup struct {
 
 // GitLabProject represents a GitLab project.
 type GitLabProject struct {
-	ID                 int64     `json:"id" db:"id"`
-	GitLabID           int       `json:"gitlab_id" db:"gitlab_id"`
-	GroupID            int64     `json:"group_id" db:"group_id"`
-	Name               string    `json:"name" db:"name"`
-	PathWithNamespace  string    `json:"path_with_namespace" db:"path_with_namespace"`
-	WebURL             string    `json:"web_url" db:"web_url"`
-	DefaultBranch      string    `json:"default_branch" db:"default_branch"`
-	Description        string    `json:"description,omitempty" db:"description"`
-	CreatedAt          time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at" db:"updated_at"`
+	ID                int64     `json:"id" db:"id"`
+	GitLabID          int       `json:"gitlab_id" db:"gitlab_id"`
+	GroupID           int64     `json:"group_id" db:"group_id"`
+	Name              string    `json:"name" db:"name"`
+	PathWithNamespace string    `json:"path_with_namespace" db:"path_with_namespace"`
+	WebURL            string    `json:"web_url" db:"web_url"`
+	DefaultBranch     string    `json:"default_branch" db:"default_branch"`
+	Description       string    `json:"description,omitempty" db:"description"`
+	CreatedAt         time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at" db:"updated_at"`
 }
 
 // ScanStatus represents the status of a repository scan.
 type ScanStatus string
 
 const (
-	ScanStatusPending    ScanStatus = "pending"
-	ScanStatusScanning   ScanStatus = "scanning"
-	ScanStatusCompleted  ScanStatus = "completed"
-	ScanStatusFailed     ScanStatus = "failed"
-	ScanStatusSkipped    ScanStatus = "skipped"
+	ScanStatusPending   ScanStatus = "pending"
+	ScanStatusScanning  ScanStatus = "scanning"
+	ScanStatusCompleted ScanStatus = "completed"
+	ScanStatusFailed    ScanStatus = "failed"
+	ScanStatusSkipped   ScanStatus = "skipped"
+	ScanStatusCancelled ScanStatus = "cancelled"
+	// ScanStatusNever is reported for a project or branch with no scan yet. It
+	// is not stored.
+	ScanStatusNever ScanStatus = "never"
+)
+
+// Kinds of scan job.
+const (
+	ScanTypeStandard       = "standard"
+	ScanTypeExternalSource = "external_source"
 )
 
 // Repository represents the scanning state of a repository.
@@ -72,6 +82,7 @@ type ScanJob struct {
 	ID           int64      `json:"id" db:"id"`
 	ProjectID    int64      `json:"project_id" db:"project_id"`
 	Branch       string     `json:"branch,omitempty" db:"branch"`
+	ScanType     string     `json:"scan_type" db:"scan_type"`
 	Status       ScanStatus `json:"status" db:"status"`
 	StartedAt    *time.Time `json:"started_at,omitempty" db:"started_at"`
 	CompletedAt  *time.Time `json:"completed_at,omitempty" db:"completed_at"`

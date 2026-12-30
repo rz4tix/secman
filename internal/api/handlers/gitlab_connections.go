@@ -107,6 +107,11 @@ func (h *GitLabConnectionHandler) Create(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if err := checkConnectionLimits(input.PageSize, input.MaxRetries); err != nil {
+		response.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	verifyTLS := true
 	if input.VerifyTLS != nil {
 		verifyTLS = *input.VerifyTLS
@@ -197,6 +202,11 @@ func (h *GitLabConnectionHandler) Update(w http.ResponseWriter, r *http.Request)
 	}
 	if err != nil {
 		response.WriteError(w, http.StatusInternalServerError, "failed to query connection")
+		return
+	}
+
+	if err := checkConnectionLimits(input.PageSize, input.MaxRetries); err != nil {
+		response.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -315,6 +325,17 @@ func (h *GitLabConnectionHandler) Test(w http.ResponseWriter, r *http.Request) {
 		"success": true,
 		"message": "Connection successful",
 	})
+}
+
+// checkConnectionLimits checks the optional numbers of a connection.
+func checkConnectionLimits(pageSize, maxRetries *int) error {
+	if pageSize != nil && (*pageSize < 1 || *pageSize > 100) {
+		return fmt.Errorf("page size must be between 1 and 100")
+	}
+	if maxRetries != nil && (*maxRetries < 0 || *maxRetries > gitlab.MaxRetries) {
+		return fmt.Errorf("max retries must be between 0 and %d", gitlab.MaxRetries)
+	}
+	return nil
 }
 
 // p converts SQLite placeholder to PostgreSQL placeholder.
