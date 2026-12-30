@@ -360,10 +360,10 @@ func (h *LLMProviderHandler) GenerateSummary(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Fetch dependency findings for this project
+	// Fetch the dependencies of this project that need attention
 	rows, err := h.db.Query(h.p(
-		`SELECT dependency_name, dependency_type, version_specified, risk_level, risk_reason, is_malicious
-		 FROM dependency_findings WHERE project_id = ? ORDER BY `+rankSQL("risk_level")+`, dependency_name LIMIT 50`),
+		`SELECT name, ecosystem, CASE WHEN version <> '' THEN version ELSE spec END, severity, reason, category
+		 FROM dependency_records WHERE project_id = ? AND severity_rank > 0 ORDER BY severity_rank DESC, name LIMIT 50`),
 		projectID,
 	)
 	if err != nil {
@@ -383,9 +383,11 @@ func (h *LLMProviderHandler) GenerateSummary(w http.ResponseWriter, r *http.Requ
 	var deps []depEntry
 	for rows.Next() {
 		var d depEntry
-		if err := rows.Scan(&d.Name, &d.Type, &d.Version, &d.Risk, &d.Reason, &d.Malicious); err != nil {
+		var category string
+		if err := rows.Scan(&d.Name, &d.Type, &d.Version, &d.Risk, &d.Reason, &category); err != nil {
 			continue
 		}
+		d.Malicious = category == "malicious"
 		deps = append(deps, d)
 	}
 
@@ -393,17 +395,17 @@ func (h *LLMProviderHandler) GenerateSummary(w http.ResponseWriter, r *http.Requ
 	prompt := fmt.Sprintf(`You are a supply-chain security analyst. Analyze the following external dependencies found in the project "%s" and provide a concise risk assessment summary.
 
 Focus on:
-1. Critical/High risk packages that need immediate attention
-2. Known malicious packages (supply-chain attacks)
-3. Packages that may be from personal/individual developer repos (potential ownership claims)
-4. Typosquatting or suspicious naming patterns
+1. Critical and high severity packages that need immediate attention
+2. Packages reported as malicious or denied by the policy
+3. Packages fetched from other registries, git repositories or addresses
+4. Possible dependency confusion, and packages that were not found
 5. Overall security posture and recommendations
 
 Dependencies found:
 `, projectName)
 
 	if len(deps) == 0 {
-		prompt += "No dependencies were found in this project.\n"
+		prompt += "No dependencies were flagged in this project.\n"
 	} else {
 		for _, d := range deps {
 			malicious := ""

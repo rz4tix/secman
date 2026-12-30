@@ -62,8 +62,8 @@ func (h *StatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	count(&stats.TotalProjects, "SELECT COUNT(*) FROM gitlab_projects WHERE is_empty = FALSE", "id")
 	count(&stats.TotalFindings, "SELECT COUNT(*) FROM findings WHERE 1 = 1", "project_id")
-	count(&stats.TotalDependencies, "SELECT COUNT(*) FROM dependency_findings WHERE 1 = 1", "project_id")
-	count(&stats.MaliciousDependencies, "SELECT COUNT(*) FROM dependency_findings WHERE is_malicious = TRUE", "project_id")
+	count(&stats.TotalDependencies, "SELECT COUNT(*) FROM dependency_records WHERE severity <> 'info'", "project_id")
+	count(&stats.MaliciousDependencies, "SELECT COUNT(*) FROM dependency_records WHERE category = 'malicious'", "project_id")
 	count(&stats.ScanJobsRunning, "SELECT COUNT(*) FROM scan_jobs WHERE status = 'scanning'", "project_id")
 	count(&stats.ScanJobsQueued, "SELECT COUNT(*) FROM scan_jobs WHERE status = 'pending'", "project_id")
 

@@ -43,6 +43,8 @@ services:
       # Only the nginx container may say who the client is.
       TRUSTED_PROXIES: ${PROXY_SUBNET_PREFIX:-172.30.57}.10
       PROJECT_ACCESS: ${PROJECT_ACCESS:-assigned}
+      # Sends public package names and versions to deps.dev and osv.dev.
+      EXTERNAL_LOOKUPS: ${EXTERNAL_LOOKUPS:-true}
       OSV_ENABLED: ${OSV_ENABLED:-false}
       SCAN_TIMEOUT: ${SCAN_TIMEOUT:-5m}
       SCAN_MAX_REPO_SIZE: ${SCAN_MAX_REPO_SIZE:-500}

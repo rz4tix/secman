@@ -3,8 +3,32 @@ import axios from 'axios';
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const;
 
 export const ECOSYSTEMS: [string, string][] = [
-  ['npm', 'npm'], ['pip', 'PyPI'], ['go', 'Go'], ['rubygems', 'RubyGems'], ['maven', 'Maven'],
-  ['gradle', 'Gradle'], ['cargo', 'Cargo'], ['composer', 'Composer'], ['nuget', 'NuGet'],
+  ['npm', 'npm'], ['pip', 'PyPI'], ['go', 'Go'], ['maven', 'Maven and Gradle'], ['nuget', 'NuGet'],
+  ['cargo', 'Cargo'], ['rubygems', 'RubyGems'], ['composer', 'Composer'], ['git', 'Git submodules'],
+];
+
+/** Where a dependency comes from. */
+export const DEPENDENCY_SOURCES: [string, string][] = [
+  ['registry', 'Package registry'], ['git', 'Git repository'], ['url', 'Direct address'],
+  ['path', 'Folder or file'], ['workspace', 'Workspace package'], ['unknown', 'Unknown source'],
+];
+
+/** Why a dependency has its severity. */
+export const CATEGORIES: [string, string][] = [
+  ['malicious', 'Known malicious'], ['denied', 'Denied by a rule'],
+  ['dependency_confusion', 'Dependency confusion'], ['unapproved_registry', 'Unapproved registry'],
+  ['not_found', 'Not in the registry'], ['local_outside_repo', 'Folder outside the repository'],
+  ['direct_source', 'Direct source'], ['ambiguous_source', 'Unclear source'],
+  ['possibly_malicious', 'Possibly malicious'], ['not_allowed', 'Not allowed in strict mode'],
+  ['unknown', 'Could not be checked'], ['official', 'Public registry'], ['approved', 'Approved'],
+  ['local', 'Part of the repository'],
+];
+
+/** What an allow or deny rule is compared with. */
+export const MATCH_TYPES: [string, string][] = [
+  ['package_exact', 'Package name'], ['package_glob', 'Package name pattern'],
+  ['registry_host', 'Registry host'], ['url_prefix', 'Address prefix'], ['git_owner', 'Git owner'],
+  ['advisory', 'Advisory exception'],
 ];
 
 export const SOURCE_TYPES: [string, string][] = [
@@ -21,6 +45,7 @@ export const FINDING_TYPES: [string, string][] = [
 const STATUS_LABELS: Record<string, string> = {
   completed: 'Scanned', scanning: 'Scanning', pending: 'Queued', failed: 'Failed',
   cancelled: 'Cancelled', skipped: 'Skipped', never: 'Not scanned',
+  partial: 'Incomplete', no_manifests: 'No manifests', skipped_empty: 'Empty repository',
 };
 
 export const capitalize = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);

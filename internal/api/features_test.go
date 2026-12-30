@@ -146,16 +146,19 @@ func TestFindingOrderFiltersAndStats(t *testing.T) {
 	}
 
 	h.exec("INSERT INTO scan_jobs (project_id, status) VALUES (?, 'completed')", one)
-	h.exec(`INSERT INTO dependency_findings (project_id, scan_job_id, file_path, dependency_name, dependency_type, risk_level, is_malicious)
-		SELECT ?, id, 'package.json', name, 'npm', risk, malicious FROM scan_jobs,
-		(SELECT 'low-one' AS name, 'low' AS risk, FALSE AS malicious UNION ALL SELECT 'bad-one', 'critical', TRUE
-		 UNION ALL SELECT 'mid-one', 'medium', FALSE) AS d`, one)
+	h.exec(`INSERT INTO dependency_records (project_id, scan_job_id, branch, fingerprint, ecosystem, name, source_type,
+			file_path, severity, severity_rank, category)
+		SELECT ?, id, 'main', name, 'npm', name, 'registry', 'package.json', severity, severity_rank, category FROM scan_jobs,
+		(SELECT 'low-one' AS name, 'low' AS severity, 1 AS severity_rank, 'unknown' AS category
+		 UNION ALL SELECT 'bad-one', 'critical', 4, 'malicious'
+		 UNION ALL SELECT 'mid-one', 'medium', 2, 'direct_source'
+		 UNION ALL SELECT 'fine-one', 'info', 0, 'official') AS d`, one)
 
 	r := admin.do("GET", "/api/v1/dependencies", nil)
 	want(t, r, 200, "dependencies")
 	var deps struct {
 		Items []struct {
-			Name string `json:"dependency_name"`
+			Name string `json:"name"`
 		} `json:"dependencies"`
 	}
 	r.into(t, &deps)
@@ -163,7 +166,7 @@ func TestFindingOrderFiltersAndStats(t *testing.T) {
 	for _, d := range deps.Items {
 		names = append(names, d.Name)
 	}
-	if !slices.Equal(names, []string{"bad-one", "mid-one", "low-one"}) {
+	if !slices.Equal(names, []string{"bad-one", "mid-one", "low-one", "fine-one"}) {
 		t.Errorf("dependencies by risk: %v", names)
 	}
 

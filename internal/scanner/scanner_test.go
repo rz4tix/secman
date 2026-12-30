@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/rz4tix/secman/internal/database"
+	"github.com/rz4tix/secman/internal/deps"
 	"github.com/rz4tix/secman/internal/models"
 )
 
@@ -161,10 +162,8 @@ func FuzzParsers(f *testing.F) {
 		"a.py", "a.js", "a.go", "a.java", "a.rb", "a.rs", "a.php", "package.json", "composer.json", "go.mod",
 		"requirements.txt", "Gemfile", "pom.xml", "build.gradle", "Cargo.toml", "a.csproj", "go.sum", ".env",
 	}
-	deps := NewDependencyScanner(nil)
 	f.Fuzz(func(t *testing.T, content string) {
 		for _, file := range files {
-			deps.ScanFile(1, 1, file, []byte(content))
 			extractPackages(file, []byte(content))
 			findSecrets(file, []byte(content), noFingerprint)
 		}
@@ -174,7 +173,6 @@ func FuzzParsers(f *testing.F) {
 // A very long line must not hide the dependencies that follow it.
 func TestLongLines(t *testing.T) {
 	long := strings.Repeat("x", 2<<20)
-	deps := NewDependencyScanner(nil)
 	for file, content := range map[string]string{
 		"requirements.txt": "# " + long + "\nrequests==2.28.1\n",
 		"go.mod":           "// " + long + "\nrequire golang.org/x/text v0.3.0\n",
@@ -184,26 +182,22 @@ func TestLongLines(t *testing.T) {
 			t.Errorf("%s: %d packages after a long line", file, len(got))
 		}
 	}
-	// The parsers for suspicious dependencies read line by line too.
+	// The parsers of dependency sources read line by line too.
 	for file, line := range map[string]string{
 		"requirements.txt": "git+http://example.test/a.git",
-		"go.mod":           "github.com/someone/tool v0.0.1",
+		"go.mod":           "require github.com/someone/tool v0.0.1",
 		"Gemfile":          "gem 'rails', git: 'http://example.test/rails.git'",
-		"build.gradle":     "implementation 'a:b:+'",
+		"build.gradle":     "implementation 'a:b:1.0'",
 		"Cargo.toml":       "[dependencies]\nreqeusts = \"*\"",
-		"go.sum":           "github.com/someone/tool v0.0.1",
 	} {
 		comment := "# "
 		if file == "go.mod" || file == "build.gradle" {
 			comment = "// "
 		}
-		without := len(deps.ScanFile(1, 1, file, []byte(line+"\n")))
-		with := len(deps.ScanFile(1, 1, file, []byte(comment+long+"\n"+line+"\n")))
-		if without == 0 {
-			t.Logf("%s: the sample produces no finding", file)
-		}
-		if with < without {
-			t.Errorf("%s: %d findings after a long line, %d without it", file, with, without)
+		without := len(deps.Parse(file, []byte(line+"\n")).Deps)
+		with := len(deps.Parse(file, []byte(comment+long+"\n"+line+"\n")).Deps)
+		if without == 0 || with < without {
+			t.Errorf("%s: %d dependencies after a long line, %d without it", file, with, without)
 		}
 	}
 }
@@ -215,19 +209,24 @@ func TestScanLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(&database.DB{Secrets: box}, nil, 0)
-	deps := NewDependencyScanner(s.db)
 
 	r := newScanResult()
 	r.findings = make([]models.Finding, maxFindingsPerScan)
-	r.dependencies = make([]models.DependencyFinding, maxDependenciesScan)
-	if err := s.examine(r, deps, 1, 1, "app.env", []byte("A=1")); err != nil {
+	r.files = make([]deps.Result, maxDependencyFiles)
+	if err := s.examine(r, "app.env", []byte("A=1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.examine(r, deps, 1, 1, "package.json", []byte("{}")); err != nil {
+	if err := s.examine(r, "package.json", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
 	if !r.secretsCut["app.env"] || !r.dependenciesCut["package.json"] {
 		t.Errorf("secrets cut: %v, dependencies cut: %v", r.secretsCut, r.dependenciesCut)
+	}
+	if r.supersededDependencies("package.json") {
+		t.Error("what was not read again is removed")
+	}
+	if !r.unfollowed {
+		t.Error("what a file that was cut includes is not known to have been read")
 	}
 
 	// Vulnerabilities have their own limit: secrets cannot use it up.
@@ -248,32 +247,74 @@ func TestScanLimits(t *testing.T) {
 	}
 }
 
+// Only a scan that looked at everything may look clean.
+func TestOutcome(t *testing.T) {
+	read := map[string]bool{"a": true}
+	for want, r := range map[string]*scanResult{
+		models.OutcomeCompleted:    {manifests: 1, read: read},
+		models.OutcomeNoManifests:  {read: read},
+		models.OutcomeSkippedEmpty: {empty: true},
+		models.OutcomePartial:      {manifests: 1, read: read, notes: []string{"a file was skipped"}},
+		models.OutcomeFailed:       {stopped: "timed out"},
+	} {
+		if got, message := r.outcome(); got != want {
+			t.Errorf("got %s (%s), want %s", got, message, want)
+		}
+	}
+	if got, _ := (&scanResult{stopped: "timed out", read: read}).outcome(); got != models.OutcomePartial {
+		t.Errorf("a scan that ran out of time: %s", got)
+	}
+}
+
+func TestNeedsContent(t *testing.T) {
+	for file, want := range map[string]bool{
+		"web/yarn.lock": true, ".npmrc": true, "a/b/c/go.mod": true, "app.env": true, "Gemfile": true,
+		"node_modules/x/yarn.lock": false, "README.md": false, "logo.png": false,
+	} {
+		if got := needsContent(file); got != want {
+			t.Errorf("%s: %v", file, got)
+		}
+	}
+	// Copies of other projects are not analysed for dependencies.
+	for _, file := range []string{
+		"node_modules/x/package.json", "vendor/a/go.mod", ".venv/lib/requirements.txt", "dist/package.json", "build/pom.xml",
+	} {
+		if dependencyFile(file) != deps.NotDependencyFile {
+			t.Errorf("%s is analysed", file)
+		}
+	}
+}
+
 // A huge name in a repository file must not take memory far beyond its size.
 func TestLongNames(t *testing.T) {
 	long := strings.Repeat("x", 1<<20)
-	deps := NewDependencyScanner(nil)
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	found := deps.ScanFile(1, 1, "requirements.txt", []byte("backdoor"+long+"==1.0\n"))
+	found := deps.Parse("requirements.txt", []byte("backdoor"+long+"==1.0\n"))
 	runtime.ReadMemStats(&after)
 	if used := after.TotalAlloc - before.TotalAlloc; used > 64<<20 {
 		t.Errorf("a 1 MB name took %d MB to analyse", used>>20)
 	}
-	if len(found) != 1 || len(found[0].DependencyName) > maxDependencyText {
-		t.Errorf("findings for a long name: %d", len(found))
+	if len(found.Deps) == 0 && len(found.Problems) == 0 {
+		t.Error("a line that is too long is neither read nor reported")
+	}
+	for _, d := range found.Deps {
+		if len(d.Name) > maxDependencyText {
+			t.Errorf("a name of %d bytes is kept", len(d.Name))
+		}
 	}
 
 	// Cutting a URL must not leave part of its password unmasked.
 	secret := strings.Repeat("s", 2*maxDependencyText)
-	found = deps.ScanFile(1, 1, "package.json",
+	found = deps.Parse("package.json",
 		[]byte(`{"dependencies":{"a":"git+https://bot:`+secret+`@host.test/r.git"}}`))
-	if len(found) == 0 {
-		t.Fatal("no finding for a dependency from a URL")
+	if len(found.Deps) != 1 {
+		t.Fatalf("%d dependencies from a URL", len(found.Deps))
 	}
-	for _, f := range found {
-		if strings.Contains(f.VersionSpecified, "ssss") {
-			t.Errorf("part of a password is kept: %s", f.VersionSpecified)
+	for _, value := range []string{found.Deps[0].Spec, found.Deps[0].SourceURL, found.Deps[0].Name} {
+		if strings.Contains(value, "ssss") {
+			t.Errorf("part of a password is kept: %s", value)
 		}
 	}
 

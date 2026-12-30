@@ -74,16 +74,26 @@ type ScanJobWithProject struct {
 	ProjectPathWithNamespace string `json:"project_path_with_namespace"`
 }
 
+// The jobs of a project's latest scan, one for each branch scanned.
+const latestRun = `j.project_id = gp.id AND j.scan_type = 'standard' AND j.created_at =
+	(SELECT MAX(k.created_at) FROM scan_jobs k WHERE k.project_id = gp.id AND k.scan_type = 'standard')`
+
+// What a job came to: what its scan could tell, once it has finished.
+const jobResult = `CASE WHEN status IN ('completed', 'skipped') AND outcome <> '' THEN outcome ELSE status END`
+
 // A project's status comes from its scan jobs, so that it follows queued,
-// cancelled and never scanned projects, and one branch that failed is not
-// hidden by another that passed in the same run.
+// cancelled and never scanned projects. A branch that failed or was not fully
+// checked is not hidden by another that passed in the same run.
 const projectStatus = `CASE
 	WHEN EXISTS(SELECT 1 FROM scan_jobs j WHERE j.project_id = gp.id AND j.scan_type = 'standard' AND j.status = 'scanning') THEN 'scanning'
 	WHEN EXISTS(SELECT 1 FROM scan_jobs j WHERE j.project_id = gp.id AND j.scan_type = 'standard' AND j.status = 'pending') THEN 'pending'
-	WHEN EXISTS(SELECT 1 FROM scan_jobs j WHERE j.project_id = gp.id AND j.scan_type = 'standard' AND j.status = 'failed'
-		AND j.created_at = (SELECT MAX(k.created_at) FROM scan_jobs k WHERE k.project_id = gp.id AND k.scan_type = 'standard')) THEN 'failed'
-	ELSE COALESCE((SELECT j.status FROM scan_jobs j WHERE j.project_id = gp.id AND j.scan_type = 'standard'
-		ORDER BY j.created_at DESC, CASE j.status WHEN 'completed' THEN 0 WHEN 'skipped' THEN 1 ELSE 2 END LIMIT 1), 'never')
+	WHEN EXISTS(SELECT 1 FROM scan_jobs j WHERE ` + latestRun + ` AND j.status = 'failed') THEN 'failed'
+	WHEN EXISTS(SELECT 1 FROM scan_jobs j WHERE ` + latestRun + ` AND j.outcome = 'partial' AND j.status = 'completed') THEN 'partial'
+	WHEN EXISTS(SELECT 1 FROM scan_jobs j WHERE ` + latestRun + ` AND j.status = 'cancelled')
+		AND EXISTS(SELECT 1 FROM scan_jobs j WHERE ` + latestRun + ` AND j.status = 'completed') THEN 'partial'
+	ELSE COALESCE((SELECT ` + jobResult + ` FROM scan_jobs WHERE project_id = gp.id AND scan_type = 'standard'
+		ORDER BY created_at DESC, CASE WHEN status = 'completed' AND outcome IN ('', 'completed') THEN 0
+			WHEN status = 'completed' THEN 1 WHEN status = 'skipped' THEN 2 ELSE 3 END LIMIT 1), 'never')
 	END`
 
 const projectSelect = `SELECT gp.id, gp.gitlab_id, gp.group_id, gp.name, gp.path_with_namespace,
@@ -201,14 +211,14 @@ func (h *ScanHandler) ListProjectBranches(w http.ResponseWriter, r *http.Request
 		}
 
 		var status models.ScanStatus
-		err := h.queryRow("SELECT status FROM scan_jobs WHERE "+condition+" ORDER BY created_at DESC, id DESC LIMIT 1",
+		err := h.queryRow("SELECT "+jobResult+" FROM scan_jobs WHERE "+condition+" ORDER BY created_at DESC, id DESC LIMIT 1",
 			id, b.Name).Scan(&status)
 		if err == nil {
 			bs.ScanStatus = status
 		}
 		var lastScanned *time.Time
 		err = h.queryRow("SELECT completed_at FROM scan_jobs WHERE "+condition+
-			" AND status IN ('completed', 'failed') ORDER BY created_at DESC, id DESC LIMIT 1", id, b.Name).Scan(&lastScanned)
+			" AND status IN ('completed', 'failed', 'skipped') ORDER BY created_at DESC, id DESC LIMIT 1", id, b.Name).Scan(&lastScanned)
 		if err == nil {
 			bs.LastScanned = lastScanned
 		}
@@ -224,7 +234,7 @@ func (h *ScanHandler) ListProjectBranches(w http.ResponseWriter, r *http.Request
 
 const scanJobSelect = `SELECT sj.id, sj.project_id, sj.status, sj.started_at, sj.completed_at,
 	COALESCE(sj.error_message, ''), sj.created_at, COALESCE(sj.branch, ''), sj.scan_type,
-	gp.name, gp.path_with_namespace
+	sj.outcome, sj.commit_sha, gp.name, gp.path_with_namespace
 	FROM scan_jobs sj
 	JOIN gitlab_projects gp ON gp.id = sj.project_id`
 
@@ -232,7 +242,7 @@ func scanScanJob(row rowScanner) (ScanJobWithProject, error) {
 	var j ScanJobWithProject
 	err := row.Scan(&j.ID, &j.ProjectID, &j.Status, &j.StartedAt, &j.CompletedAt,
 		&j.ErrorMessage, &j.CreatedAt, &j.Branch, &j.ScanType,
-		&j.ProjectName, &j.ProjectPathWithNamespace)
+		&j.Outcome, &j.CommitSHA, &j.ProjectName, &j.ProjectPathWithNamespace)
 	return j, err
 }
 
@@ -821,104 +831,6 @@ func (h *ScanHandler) SyncProjects(w http.ResponseWriter, r *http.Request) {
 		"projects_found":   len(synced),
 		"projects_created": len(synced),
 	})
-}
-
-// dependencyFilters appends the optional query-string filters to where.
-func dependencyFilters(r *http.Request, where string, args []any) (string, []any) {
-	if v := r.URL.Query().Get("risk_level"); v != "" {
-		where += " AND df.risk_level = ?"
-		args = append(args, v)
-	}
-	if v := r.URL.Query().Get("dependency_type"); v != "" {
-		where += " AND df.dependency_type = ?"
-		args = append(args, v)
-	}
-	if r.URL.Query().Get("malicious_only") == "true" {
-		where += " AND df.is_malicious = TRUE"
-	}
-	return searchFilter(r, where, args, "df.dependency_name", "df.file_path", "gp.name")
-}
-
-// DependencyWithProject extends DependencyFinding with project name for display.
-type DependencyWithProject struct {
-	models.DependencyFinding
-	ProjectName   string `json:"project_name"`
-	ProjectPath   string `json:"project_path"`
-	ProjectWebURL string `json:"project_web_url"`
-	Branch        string `json:"branch"`
-}
-
-// writeDependencies writes one page of dependency findings matching where.
-// where must be built from constants; values go in args.
-func (h *ScanHandler) writeDependencies(w http.ResponseWriter, r *http.Request, where string, args []any) {
-	page, perPage := parsePagination(r)
-	from := " FROM dependency_findings df JOIN gitlab_projects gp ON gp.id = df.project_id WHERE " + where
-
-	var total int
-	if err := h.queryRow("SELECT COUNT(*)"+from, args...).Scan(&total); err != nil {
-		log.Printf("[ScanHandler] Error counting dependencies: %v", err)
-		response.WriteError(w, http.StatusInternalServerError, "failed to count dependencies")
-		return
-	}
-
-	rows, err := h.query(
-		`SELECT df.id, df.project_id, df.scan_job_id, df.file_path, df.line_number,
-		 df.dependency_name, df.dependency_type, df.version_specified, df.risk_level,
-		 df.risk_reason, df.is_malicious, df.known_malicious_match, df.created_at,
-		 gp.name, gp.path_with_namespace, gp.web_url,
-		 COALESCE((SELECT sj.branch FROM scan_jobs sj WHERE sj.id = df.scan_job_id), '')`+from+
-			" ORDER BY "+rankSQL("df.risk_level")+", df.dependency_name ASC, df.id ASC LIMIT ? OFFSET ?",
-		append(args, perPage, (page-1)*perPage)...)
-	if err != nil {
-		log.Printf("[ScanHandler] Error querying dependency findings: %v", err)
-		response.WriteError(w, http.StatusInternalServerError, "failed to query dependencies")
-		return
-	}
-	defer rows.Close()
-
-	deps := []DependencyWithProject{}
-	for rows.Next() {
-		var d DependencyWithProject
-		if err := rows.Scan(&d.ID, &d.ProjectID, &d.ScanJobID, &d.FilePath, &d.LineNumber,
-			&d.DependencyName, &d.DependencyType, &d.VersionSpecified, &d.RiskLevel,
-			&d.RiskReason, &d.IsMalicious, &d.KnownMaliciousMatch, &d.CreatedAt,
-			&d.ProjectName, &d.ProjectPath, &d.ProjectWebURL, &d.Branch); err != nil {
-			log.Printf("[ScanHandler] Error scanning dependency row: %v", err)
-			continue
-		}
-		deps = append(deps, d)
-	}
-
-	writePage(w, "dependencies", deps, total, page, perPage)
-}
-
-// ListProjectDependencies handles GET /api/v1/projects/{id}/dependencies
-func (h *ScanHandler) ListProjectDependencies(w http.ResponseWriter, r *http.Request) {
-	id, ok := projectID(w, r)
-	if !ok || !h.access.require(w, r, id) {
-		return
-	}
-	where, args := dependencyFilters(r, "df.project_id = ?", []any{id})
-	h.writeDependencies(w, r, where, args)
-}
-
-// ListDependencies handles GET /api/v1/dependencies
-func (h *ScanHandler) ListDependencies(w http.ResponseWriter, r *http.Request) {
-	condition, args := h.access.scope(r, "df.project_id")
-	where := "1 = 1" + condition
-
-	if projectIDStr := r.URL.Query().Get("project_id"); projectIDStr != "" {
-		id, err := strconv.ParseInt(projectIDStr, 10, 64)
-		if err != nil {
-			response.WriteError(w, http.StatusBadRequest, "invalid project_id")
-			return
-		}
-		where += " AND df.project_id = ?"
-		args = append(args, id)
-	}
-
-	where, args = dependencyFilters(r, where, args)
-	h.writeDependencies(w, r, where, args)
 }
 
 // upsertGroup inserts or updates a GitLab group in the database.

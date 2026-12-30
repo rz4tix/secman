@@ -1,7 +1,9 @@
+import DependencyFilters from '../components/DependencyFilters';
 import Pagination from '../components/Pagination';
 import { DependencyTable, FindingsTable } from '../components/tables';
 import { EmptyState, LoadError, Loading, PageHeader, SearchBox, Select, Tabs } from '../components/ui';
-import { ECOSYSTEMS, FINDING_TYPES, SEVERITIES, capitalize, plural, withQuery } from '../lib/format';
+import { dependencyFiltered, dependencyQuery } from '../lib/dependencies';
+import { FINDING_TYPES, SEVERITIES, capitalize, plural, withQuery } from '../lib/format';
 import { useApi, useDebounced, useFilters } from '../lib/hooks';
 import type { DependencyPage, Finding, Page, Project } from '../lib/types';
 
@@ -18,29 +20,56 @@ export default function Findings() {
   const projects = useApi<Project[]>('/projects');
   // Totals for the tabs, which only the project choice changes.
   const findingTotal = useApi<Page<Finding>>(withQuery('/findings', { project_id: project, per_page: 1 }));
-  const dependencyTotal = useApi<DependencyPage>(withQuery('/dependencies', { project_id: project, per_page: 1 }));
+  const dependencyTotal = useApi<DependencyPage>(withQuery('/dependencies', {
+    project_id: project, flagged: true, per_page: 1,
+  }));
+  const dependencyRead = useApi<DependencyPage>(withQuery('/dependencies', { project_id: project, per_page: 1 }));
 
   const findings = useApi<Page<Finding>>(tab !== 'findings' ? null : withQuery('/findings', {
     project_id: project, severity: filters.get('severity'), type: filters.get('type'), q: search,
     page: filters.page, per_page: perPage,
   }));
+  const dependencySelection = { ...dependencyQuery(filters.get, search), project_id: project };
   const dependencies = useApi<DependencyPage>(tab !== 'dependencies' ? null : withQuery('/dependencies', {
-    project_id: project, risk_level: filters.get('risk'), dependency_type: filters.get('ecosystem'),
-    malicious_only: filters.get('malicious') === 'true', q: search,
-    page: filters.page, per_page: perPage,
+    ...dependencySelection, page: filters.page, per_page: perPage,
   }));
 
   const list = tab === 'findings' ? findings : dependencies;
   const data = list.data;
   const count = tab === 'findings' ? findings.data?.items.length : dependencies.data?.dependencies.length;
-  const unfiltered = (tab === 'findings' ? findingTotal : dependencyTotal).data?.total;
+  const read = dependencyRead.data?.total ?? 0;
+  const unfiltered = tab === 'findings' ? findingTotal.data?.total
+    : (filters.get('show') === 'all' ? dependencyRead : dependencyTotal).data?.total;
   const noun = tab === 'findings' ? ['finding', 'findings'] : ['dependency', 'dependencies'];
 
   const refresh = () => {
     list.reload();
     findingTotal.reload();
     dependencyTotal.reload();
+    dependencyRead.reload();
   };
+
+  let empty = <EmptyState icon="lens" title="Nothing matches"><p>Change the search or the filters.</p></EmptyState>;
+  if (tab === 'findings' && !unfiltered) {
+    empty = (
+      <EmptyState icon="lens" title="No findings yet">
+        <p>Results appear here after a project is scanned.</p>
+      </EmptyState>
+    );
+  } else if (tab === 'dependencies' && !dependencyFiltered(filters.get)) {
+    empty = read > 0 ? (
+      <EmptyState icon="crate" title="Nothing flagged">
+        <p>
+          {plural(read, 'dependency was', 'dependencies were')} read and none is flagged. A project whose scan
+          failed or was incomplete may hold more.
+        </p>
+      </EmptyState>
+    ) : (
+      <EmptyState icon="crate" title="No dependencies listed">
+        <p>Dependencies appear here after a project is scanned.</p>
+      </EmptyState>
+    );
+  }
 
   const projectOptions: [string, string][] = [
     ['', 'All projects'],
@@ -83,17 +112,7 @@ export default function Findings() {
                 options={[['', 'Any type'], ...FINDING_TYPES]} />
             </>
           ) : (
-            <>
-              <Select label="Risk" value={filters.get('risk')} onChange={(v) => filters.set('risk', v)}
-                options={[['', 'Any risk'], ...severityOptions.slice(0, 4)]} />
-              <Select label="Ecosystem" value={filters.get('ecosystem')} onChange={(v) => filters.set('ecosystem', v)}
-                options={[['', 'All ecosystems'], ...ECOSYSTEMS]} />
-              <label className="check">
-                <input type="checkbox" checked={filters.get('malicious') === 'true'}
-                  onChange={(e) => filters.set('malicious', e.target.checked ? 'true' : '')} />
-                Known malicious only
-              </label>
-            </>
+            <DependencyFilters query={dependencySelection} />
           )}
         </div>
 
@@ -102,13 +121,7 @@ export default function Findings() {
         {!data ? (
           !list.error && <Loading>Loading...</Loading>
         ) : data.total === 0 ? (
-          unfiltered ? (
-            <EmptyState icon="lens" title="Nothing matches"><p>Change the search or the filters.</p></EmptyState>
-          ) : (
-            <EmptyState icon={tab === 'findings' ? 'lens' : 'crate'} title={tab === 'findings' ? 'No findings yet' : 'No flagged dependencies'}>
-              <p>Results appear here after a project is scanned.</p>
-            </EmptyState>
-          )
+          empty
         ) : (
           <>
             <p className="summary" role="status">
@@ -126,7 +139,7 @@ export default function Findings() {
             ) : tab === 'findings' ? (
               <FindingsTable findings={findings.data!.items} showProject />
             ) : (
-              <DependencyTable dependencies={dependencies.data!.dependencies} showProject />
+              <DependencyTable dependencies={dependencies.data!.dependencies} showProject onChanged={refresh} />
             )}
           </>
         )}

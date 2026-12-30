@@ -38,6 +38,24 @@ export function ScanStatus({ status }: { status: string }) {
   return <span className={`stamp status-${status}`}>{statusLabel(status)}</span>;
 }
 
+// Only a completed scan with nothing found may look clean, so every other
+// outcome says what it could not tell.
+const SCAN_NOTICES: Record<string, string> = {
+  never: 'This project has not been scanned, so nothing is known about it yet.',
+  partial: 'The latest scan is incomplete: some files, lookups or branches were not checked, so results may be '
+    + 'missing. Scan history says which.',
+  failed: 'The latest scan failed, so results may be old or missing. Scan history has the reason.',
+  cancelled: 'The latest scan was cancelled before it finished.',
+  skipped: 'The latest scan was skipped, so nothing new is known.',
+  no_manifests: 'No supported dependency manifest or lockfile was found, so no dependencies were checked.',
+  skipped_empty: 'The repository has no files on the scanned branch, so there was nothing to check.',
+};
+
+export function ScanNotice({ status }: { status: string }) {
+  const text = SCAN_NOTICES[status];
+  return text ? <p className={`scan-notice notice-${status}`} role="status">{text}</p> : null;
+}
+
 export function Loading({ children }: { children: ReactNode }) {
   return (
     <div className="page-loading" role="status">

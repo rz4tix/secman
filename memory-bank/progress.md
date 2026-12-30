@@ -88,6 +88,7 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 | Project Detail | `/projects/:id` | ✅ Tabs (findings, dependencies, external sources, branches, history), LLM summary |
 | Findings | `/findings` | ✅ Findings + dependencies tabs, filters |
 | External Sources | `/external-sources` | ✅ Sources found, trusted hosts, CSV export |
+| Policy | `/policy` | Admin: mode, rules, internal package patterns, change log (not built yet) |
 | GitLab Connections | `/gitlab-connections` | ✅ CRUD, test connection |
 | LLM Providers | `/llm-providers` | ✅ CRUD, verify_tls toggle |
 | Profile | `/profile` | ✅ Update username, change password |
@@ -116,13 +117,19 @@ Requested by the owner, including backend changes.
 - External Sources routes are registered again (lost in a merge) and now require sign-in.
 - Checked: `go test -race ./...`, API tests on PostgreSQL 18, frontend build and lint, browser walkthrough (desktop, tablet and phone widths) and the production build behind nginx with its CSP.
 
+## Dependency source analysis (2026-12-30)
+Parsers, classification and the allow/deny policy are in `internal/deps`; see the README section.
+- **Nothing from this work was compiled, linted or tested.** Tests were written but never run.
+- Next: `go build ./...`, `go vet ./...`, `go test ./...`, `cd web && npm run build && npm run lint`, then a browser check of the Dependencies tabs and the Policy page.
+- `EXTERNAL_LOOKUPS` defaults to true: public package names and versions go to deps.dev and osv.dev.
+
 ## Remaining / Not Started
 - All planned pages are implemented.
 - Finding status (triage) cannot be changed: there is no API for it.
 
 ### Known limits
 - Only the first (oldest) GitLab connection is used.
-- Threat list in `internal/scanner/patterns.go`: `solc`, `bs4`, `uuidv4`, `uuidv7` look like legitimate packages, and `rc`, `coa`, `colors`, `faker`, `node-ipc` are flagged at every version.
+- A password with an unencoded `/`, `?` or `#` makes an address invalid; common forms are redacted, but a digits-only start followed by a single-label host is read as a port.
 
 ---
 

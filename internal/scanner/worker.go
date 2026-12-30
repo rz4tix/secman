@@ -44,11 +44,13 @@ func (w *Worker) Start(interval time.Duration) {
 		defer ticker.Stop()
 
 		// Do an immediate check on startup
+		w.expireRules()
 		w.processPendingJobs()
 
 		for {
 			select {
 			case <-ticker.C:
+				w.expireRules()
 				w.processPendingJobs()
 			case <-w.quit:
 				log.Println("[Worker] Scan worker stopped")
@@ -63,6 +65,13 @@ func (w *Worker) Stop() {
 	close(w.quit)
 }
 
+// expireRules lets a rule that has run out stop applying to what is stored.
+func (w *Worker) expireRules() {
+	if err := w.scanner.dependencyStore.ExpireRules(); err != nil {
+		log.Printf("[Worker] Error applying expired rules: %v", err)
+	}
+}
+
 // failInterruptedJobs closes jobs left "scanning" by a process that stopped.
 // They would otherwise block new scans of the project.
 func (w *Worker) failInterruptedJobs() {
@@ -74,7 +83,8 @@ func (w *Worker) failInterruptedJobs() {
 		log.Printf("[Worker] Error resetting interrupted repositories: %v", err)
 	}
 	_, err = w.db.Exec(w.db.Rebind(
-		`UPDATE scan_jobs SET status = 'failed', completed_at = ?, error_message = 'Interrupted by a server restart'
+		`UPDATE scan_jobs SET status = 'failed', completed_at = ?, error_message = 'Interrupted by a server restart',
+		   outcome = CASE WHEN scan_type = 'standard' THEN 'failed' ELSE '' END
 		 WHERE status = 'scanning'`), now)
 	if err != nil {
 		log.Printf("[Worker] Error resetting interrupted jobs: %v", err)
@@ -135,13 +145,13 @@ func (w *Worker) fetchPendingJobs() ([]ScanJob, error) {
 
 // finish records a job's outcome. An external source scan says nothing about
 // the project's security scan, so only the job is updated for it.
-func (w *Worker) finish(job ScanJob, status, message string) {
+func (w *Worker) finish(job ScanJob, outcome, message string) {
 	if job.ScanType == models.ScanTypeExternalSource {
 		now := time.Now()
-		w.scanner.updateJobStatus(job.ID, status, &now, message)
+		w.scanner.updateJobStatus(job.ID, jobStatus(outcome), &now, message)
 		return
 	}
-	w.scanner.finish(job.ProjectID, job.ID, status, message)
+	w.scanner.finish(job.ProjectID, job.ID, outcome, message)
 }
 
 // processJob processes a single scan job. A panic fails that job only; without
@@ -150,7 +160,7 @@ func (w *Worker) processJob(job ScanJob) {
 	defer func() {
 		if p := recover(); p != nil {
 			log.Printf("[Worker] Scan job %d crashed: %v\n%s", job.ID, p, debug.Stack())
-			w.finish(job, "failed", "Internal error while scanning, see the server log")
+			w.finish(job, models.OutcomeFailed, "Internal error while scanning, see the server log")
 		}
 	}()
 
@@ -163,7 +173,7 @@ func (w *Worker) processJob(job ScanJob) {
 		 WHERE p.id = ?`), job.ProjectID).Scan(&gitlabID, &defaultBranch)
 	if err != nil {
 		log.Printf("[Worker] Error fetching project %d: %v", job.ProjectID, err)
-		w.finish(job, "failed", "Project not found")
+		w.finish(job, models.OutcomeFailed, "Project not found")
 		return
 	}
 
@@ -184,20 +194,6 @@ func (w *Worker) processJob(job ScanJob) {
 
 	// Ensure repository record exists
 	w.ensureRepository(job.ProjectID)
-
-	// Quick check if the repository has any files — skip empty repos
-	client, clientErr := w.scanner.getClient(w.scanner.fallback)
-	if clientErr == nil && client != nil {
-		tree, treeErr := client.GetRepositoryTree(gitlabID, "", branch)
-		if treeErr != nil {
-			log.Printf("[Worker] Error checking tree for project %d (branch: %s): %v", job.ProjectID, branch, treeErr)
-			// Fall through and let ScanProject handle the error
-		} else if len(tree) == 0 {
-			log.Printf("[Worker] Skipping scan for project %d (branch: %s) — no files found", job.ProjectID, branch)
-			w.finish(job, "skipped", "No source files found in this repository branch")
-			return
-		}
-	}
 
 	// Run the scan
 	if _, err := w.scanner.ScanProject(job.ProjectID, job.ID, gitlabID, branch); err != nil {

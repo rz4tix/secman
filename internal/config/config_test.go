@@ -39,8 +39,13 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.Auth.DefaultPassword != "" || cfg.Security.ProjectAccess != ProjectAccessAssigned ||
 		!cfg.Security.CookieSecure || cfg.Security.AllowLoopbackGitLab || cfg.Scan.OSVEnabled ||
-		len(cfg.Security.TrustedProxies) != 0 {
+		!cfg.Scan.ExternalLookups || len(cfg.Security.TrustedProxies) != 0 {
 		t.Errorf("defaults are not the safe ones: %+v %+v", cfg.Security, cfg.Scan)
+	}
+
+	t.Setenv("EXTERNAL_LOOKUPS", "false")
+	if cfg, err = Load(); err != nil || cfg.Scan.ExternalLookups {
+		t.Errorf("lookups cannot be turned off: %v", err)
 	}
 
 	t.Setenv("TRUSTED_PROXIES", "10.0.0.1, 172.16.0.0/12")

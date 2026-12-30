@@ -16,6 +16,7 @@
 - [Özellikler](#-özellikler)
 - [Hızlı Başlangıç](#-hızlı-başlangıç)
 - [Proje Yapısı](#-proje-yapısı)
+- [Bağımlılık Analizi ve Politika](#-bağımlılık-analizi-ve-politika)
 - [API Referansı](#-api-referansı)
 - [Konfigürasyon](#-konfigürasyon)
 - [Tech Stack](#-tech-stack)
@@ -32,7 +33,9 @@
 | Özellik | Açıklama |
 |---------|----------|
 | **🔗 GitLab Entegrasyonu** | Group/proje keşfi, repository listeleme, branch yönetimi |
-| **🛡️ Güvenlik Taraması** | Bağımlılık analizi, secret taraması, kod incelemesi |
+| **🛡️ Güvenlik Taraması** | Secret taraması, bilinen açıklar, kod incelemesi |
+| **📦 Bağımlılık Kaynağı Analizi** | Her paketin nereden geldiğini sınıflandırır, zararlı paket kayıtlarını ve dependency confusion'ı işaretler, CSV/JSON dışa aktarır |
+| **📜 İzin/Engel Politikası** | Global veya proje bazlı allow/deny kuralları, dahili paket kalıpları, monitor ve strict mod, denetim kaydı |
 | **🤖 LLM Analizi** | OpenAI uyumlu API ile AI destekli kod review (isteğe bağlı) |
 | **🧭 Harici Kaynaklar** | Güvenilen host listesi dışından gelen kod, paket ve imajları listeler, CSV olarak dışa aktarır |
 | **📊 Dashboard** | Vahşi Batı temalı React arayüz, gerçek zamanlı istatistikler |
@@ -118,6 +121,9 @@ docker compose up -d --build
 - `/api/v1/external-source/*` artık giriş ister. Host ekleme, silme ve tarama yalnızca admin içindir.
 - API istemcileri: refresh token artık yanıt gövdesinde dönmez, `secman_refresh` cookie'si olarak gelir. `refresh` ve `logout` istekleri `X-Requested-With` header'ı ister.
 - API container'ı root olmayan bir kullanıcıyla (UID 10001) çalışır. `secman-data` volume'unda root'a ait eski dosyalar varsa sahipliğini değiştirin.
+- **Bağımlılık analizi:** yükseltmeden sonra public paket adları ve versiyonları varsayılan olarak `api.deps.dev` ve `api.osv.dev`'e gönderilir. İstemiyorsanız başlatmadan önce `EXTERNAL_LOOKUPS=false` yapın.
+- Bağımlılık listesi ilk yeni taramadan sonra dolar. Eski `dependency_findings` tablosu silinmez ama artık gösterilmez. Ada bakan eski zararlı paket ve typosquat kuralları kaldırıldı.
+- `/api/v1/dependencies` yanıtındaki alanlar ve filtreler değişti (aşağıya bakın).
 
 ---
 
@@ -140,8 +146,9 @@ secman/
 │   │   ├── migrations.go    #   SQL migration'ları
 │   │   └── postgres.go / sqlite.go
 │   ├── models/              # Veri modelleri (User, Project, Finding...)
+│   ├── deps/                # Bağımlılık parser'ları, sınıflandırma, politika, dış sorgular
 │   └── scanner/             # Tarama motoru
-│       ├── dependency.go    #   Bağımlılık analizi
+│       ├── dependencies.go  #   Bağımlılık dosyalarını toplama
 │       ├── secret.go        #   Secret taraması
 │       └── external_source*.go  # Harici kaynak tespiti
 ├── web/                     # React frontend (Vite + TypeScript)
@@ -166,6 +173,81 @@ secman/
 ├── memory-bank/             # Proje durumu dokümantasyonu
 └── README.md
 ```
+
+## 📦 Bağımlılık Analizi ve Politika
+
+Her branch taraması, bağımlılık dosyalarını okur, her paketin **nereden geldiğine** bakar ve izin/engel politikasını uygular. Sonuçlar arayüzde **Dependencies** sekmelerinde, politika ise yalnızca adminin gördüğü **Policy** sayfasındadır.
+
+### Tarama durumu
+
+| Durum | Anlamı |
+|-------|--------|
+| `completed` | Her şey okundu ve kontrol edildi. **Yalnızca bu durum, bulgu yoksa "temiz" demektir** |
+| `partial` | Bazı dosyalar, sorgular veya branch'ler tamamlanamadı. Sebep tarama geçmişinde yazar |
+| `failed` | Tarama yapılamadı (sebebiyle birlikte) |
+| `no_manifests` | Desteklenen manifest veya lockfile yok |
+| `skipped_empty` | GitLab `empty_repo=true` döndürdü, tarama atlandı |
+
+### Nasıl okunur
+
+- Dosya listesi tek bir commit SHA'sında, keyset sayfalama ile özyinelemeli alınır.
+- `node_modules`, `vendor`, `.venv`, `dist`, `build`, `third_party`, `bower_components` altındaki bağımlılık dosyaları okunmaz (secret taraması okur).
+- Sınırlar: dosya başına 5 MB, 50.000 dosya listesi girdisi, 1.000 bağımlılık dosyası, 20.000 bağımlılık, toplamda `SCAN_MAX_REPO_SIZE`. Aşılırsa durum `partial` olur.
+- Paket yöneticisi veya depo kodu çalıştırılmaz, dosyalardaki adreslere bağlanılmaz.
+- Kaynak adreslerinden kullanıcı adı, şifre, sorgu ve fragment çıkarılır; dosyada yazan ifadedeki kimlik bilgileri de saklanmadan, loglanmadan ve gösterilmeden önce gizlenir. Güvenilir okunamayan bir adres `[unreadable address]` olarak gösterilir ve hiçbir kural onu onaylayamaz.
+
+### Desteklenen dosyalar
+
+| Ekosistem | Dosyalar |
+|-----------|----------|
+| npm | `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `.npmrc`, `.yarnrc`, `.yarnrc.yml` |
+| Python | `requirements*.txt`, `requirements*.in`, constraints, `pyproject.toml`, `Pipfile`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `setup.cfg`, `pip.conf`, `pip.ini` |
+| Go | `go.mod`, `go.work` |
+| Maven / Gradle | `pom.xml`, `*.gradle`, `*.gradle.kts`, `libs.versions.toml` |
+| NuGet | `*.csproj`, `*.fsproj`, `*.vbproj`, `packages.config`, `packages.lock.json`, `Directory.Packages.props`, `Directory.Build.props`, `nuget.config` |
+| Cargo | `Cargo.toml`, `Cargo.lock` |
+| RubyGems | `Gemfile`, `gems.rb`, `Gemfile.lock`, `gems.locked` |
+| Composer | `composer.json`, `composer.lock` |
+| Git | `.gitmodules` |
+
+**Desteklenmeyenler** (tarama `partial` olur): `setup.py`, `*.gemspec`, `build.sbt`, `Package.swift`, `pubspec.yaml`, `mix.exs`, `bun.lock(b)`, `conanfile.*`, `paket.dependencies`, `deps.edn`, `project.clj`, `cpanfile`, `Podfile`, `Cartfile` ve Gradle'ın dinamik tanımları.
+**Okunmayanlar:** `go.sum`, `.cargo/config`, `pnpm-workspace.yaml`, conda ortam dosyaları.
+
+### Önem derecesi
+
+| Derece | Sebep (`category`) |
+|--------|--------------------|
+| `critical` | `malicious` (OSV `MAL-` kaydı), `denied`, `dependency_confusion` |
+| `high` | `unapproved_registry`, `not_found`, `local_outside_repo`, okunamayan adres (`ambiguous_source`) |
+| `medium` | `direct_source` (git, URL, fork), `ambiguous_source` (birden fazla kaynak), `possibly_malicious`, `not_allowed` (strict mod) |
+| `low` | `unknown` (kontrol edilemedi) |
+| `info` | `official`, `approved`, `local` |
+
+Şifresiz indirme (`http://`, `git://`) veya tam commit SHA'sına sabitlenmemiş git referansı dereceyi bir kademe yükseltir. Sıralama isme göre değil, dereceye göredir.
+
+### Politika
+
+- **Kural:** `allow` | `deny`, ekosistem (boş = hepsi), eşleşme türü (`registry_host`, `url_prefix`, `git_owner`, `package_exact`, `package_glob`, `advisory`), isteğe bağlı versiyon, global veya proje kapsamı, sebep, oluşturan, isteğe bağlı bitiş tarihi, açık/kapalı.
+- **Dahili paket kalıpları** (örn. `@myorg/*`): bu adlar dışarı gönderilmez; public registry'den geliyorsa `dependency_confusion` olur.
+- **Mod:** `monitor` (varsayılan) riskli olanı işaretler. `strict` açıkça izin verilmeyen her şeyi işaretler.
+- **Öncelik:** deny > malicious > public registry'den gelen dahili ad > proje allow > global allow ve güvenilen host'lar > kaynağa göre sınıflandırma.
+- Proje allow kuralı global deny'ı geçemez. Zararlı paket kaydı yalnızca o advisory ID ve versiyon için `advisory` kuralıyla bastırılabilir.
+- Allow kuralı, paketin alınabileceği **tüm** kaynakları kapsamalıdır.
+- Host'lar ayrıştırılmış adla birebir karşılaştırılır (`registry.npmjs.org.evil.com` ve `registry.npmjs.org@evil.com` npm sayılmaz).
+- Her sonuçta karar veren kural saklanır. Politika değişince saklanan bağımlılıklar yeni tarama olmadan yeniden değerlendirilir. Değişiklikler yalnızca admin yapabilir ve denetim kaydına yazılır.
+
+### Dış sorgular
+
+`EXTERNAL_LOOKUPS=true` (**varsayılan**) iken public paketlerin **adı ve versiyonu** şu servislere gönderilir:
+
+- `api.deps.dev` (v3): paket var mı. Yalnızca 404 `not_found` sayılır; timeout, 429 ve 5xx `unknown` + `partial` olur.
+- `api.osv.dev` (`/v1/querybatch`): `MAL-` kayıtları zararlı sayılır, geri çekilmiş kayıtlar yok sayılır, versiyon kontrol edilir.
+
+Dahili, özel, git ve yerel paket adları gönderilmez. Bir paketin özel olduğu depodan veya politikadan anlaşılamıyorsa (örn. registry ayarı depo dışındaysa veya private bir GitHub Go modülüyse) adı **dahili paket kalıbı** olarak ekleyin. Hiçbir şey göndermemek için `EXTERNAL_LOOKUPS=false` yapın; bu durumda zararlı paket ve varlık kontrolü yapılmaz.
+
+Ayrıca: adminin elle başlattığı **LLM özeti**, işaretlenen bağımlılıkların adlarını (dahili olanlar dahil) yapılandırdığınız LLM sağlayıcısına gönderir.
+
+---
 
 ## 📡 API Referansı
 
@@ -201,14 +283,15 @@ Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerek
 | `GET` | `/api/v1/projects/:id/findings` | ✅ | Proje bulguları |
 | `GET` | `/api/v1/projects/:id/dependencies` | ✅ | Proje bağımlılıkları |
 | `GET` | `/api/v1/findings` | ✅ | Tüm bulgular (filtrelenebilir) |
-| `GET` | `/api/v1/dependencies` | ✅ | Tüm bağımlılık bulguları |
+| `GET` | `/api/v1/dependencies` | ✅ | Tüm projelerin bağımlılıkları |
+| `GET` | `/api/v1/dependencies/export` | ✅ | Aynı filtrelerle `format=csv` veya `json` |
 | `GET` | `/api/v1/scan-jobs` | ✅ | Tarama geçmişi |
 | `GET` | `/api/v1/scan-jobs/:id` | ✅ | Tarama detayı |
 
 Listeler `page` ve `per_page` (en fazla 100) ile sayfalanır. Bulgular en ciddisi önce sıralanır. Filtreler:
 
 - Bulgular: `project_id`, `severity`, `status`, `type`, `branch`, `q` (metin araması)
-- Bağımlılıklar: `project_id`, `risk_level`, `dependency_type`, `malicious_only=true`, `q`
+- Bağımlılıklar: `project_id`, `branch`, `severity`, `category`, `ecosystem`, `source_type`, `direct=true|false`, `flagged=true` (`info` hariç), `malicious_only=true`, `q`
 - Tarama geçmişi: `project_id`, `status`
 
 ### Harici Kaynaklar
@@ -222,6 +305,19 @@ Listeler `page` ve `per_page` (en fazla 100) ile sayfalanır. Bulgular en ciddis
 | `POST` | `/api/v1/external-source/allowlist` | Admin | Güvenilen host ekle |
 | `DELETE` | `/api/v1/external-source/allowlist/:id` | Admin | Güvenilen host'u kaldır |
 | `POST` | `/api/v1/external-source/projects/:id/scan` | Admin | Yalnızca harici kaynak kontrolü |
+
+### Politika
+
+| Metot | Endpoint | Auth | Açıklama |
+|--------|----------|------|----------|
+| `GET` | `/api/v1/policy` | Admin | Mod, kurallar, dahili paket kalıpları |
+| `POST` | `/api/v1/policy/rules` | Admin | Kural ekle |
+| `PUT` | `/api/v1/policy/rules/:id` | Admin | Kuralı değiştir |
+| `DELETE` | `/api/v1/policy/rules/:id` | Admin | Kuralı sil |
+| `POST` | `/api/v1/policy/internal-packages` | Admin | Dahili paket kalıbı ekle |
+| `DELETE` | `/api/v1/policy/internal-packages/:id` | Admin | Kalıbı kaldır |
+| `PUT` | `/api/v1/policy/mode` | Admin | `monitor` veya `strict` |
+| `GET` | `/api/v1/policy/audit` | Admin | Politika değişiklik kaydı |
 
 ### Tarama İşlemleri
 
@@ -307,7 +403,8 @@ Tüm konfigürasyon `.env` dosyası veya ortam değişkenleri ile yapılır. Git
 | `COOKIE_SECURE` | `true` | — | Yalnızca localhost dışında düz HTTP kullanılacaksa `false` |
 | `TRUSTED_PROXIES` | boş | — | `X-Real-IP` header'ına güvenilen proxy adresleri |
 | `ALLOW_LOOPBACK_GITLAB` | `false` | — | Aynı makinedeki GitLab'a izin ver |
-| `OSV_ENABLED` | `false` | — | `true` ise bağımlılık adları ve sürümleri api.osv.dev'e gönderilir. `false` ise kısa, yerleşik bir liste kullanılır |
+| `EXTERNAL_LOOKUPS` | `true` | — | Public paket adları ve versiyonları `api.deps.dev` ve `api.osv.dev`'e sorulur (varlık ve zararlı paket kontrolü). `false` ise bu iki servise hiçbir şey gönderilmez |
+| `OSV_ENABLED` | `false` | — | Bilinen açık (vulnerability) bulguları için api.osv.dev sorgusu. `false` ise kısa, yerleşik bir liste kullanılır. `EXTERNAL_LOOKUPS=false` iken etkisizdir |
 | `SCAN_TIMEOUT` | `5m` | — | Bir branch taramasının süre sınırı |
 | `SCAN_MAX_REPO_SIZE` | `500` | — | Bir branch'ten okunan dosyaların toplam boyutu (MB) |
 | `HTTPS_PORT` | `3000` | — | Compose: arayüzün yayınlandığı port |
@@ -377,6 +474,8 @@ Tüm arayüz, login sayfasındaki pixel art Wild West temasını kullanır.
 - RBAC: `admin` ve `user` rolleri, kullanıcı başına proje erişimi
 - GitLab token'ları ve LLM anahtarları AES-256-GCM ile şifrelenir
 - Taramada bulunan secret değerleri saklanmaz, maskelenir
+- Bağımlılık taraması paket yöneticisi veya depo kodu çalıştırmaz, dosyalardaki adreslere bağlanmaz, adreslerdeki kimlik bilgilerini siler
+- CSV dışa aktarımlarında formül enjeksiyonu engellenir
 - Link-local ve cloud metadata adreslerine bağlanılmaz
 - nginx yalnızca HTTPS sunar, HSTS ve Content-Security-Policy uygular
 - CORS sadece `FRONTEND_URL` için yapılandırılır
