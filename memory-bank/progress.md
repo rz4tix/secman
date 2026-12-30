@@ -28,6 +28,10 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 | `--rust` | `#8c2f1b` | Accent / danger |
 | `--ink` | `#2b1d0e` | Text |
 | `--gold` | `#c9a34a` | Brand, active nav |
+| `--ink-muted` | `#6b5b46` | Secondary text |
+| `--burnt` | `#a2491a` | High severity |
+| `--cactus` | `#3b5a2a` | Success |
+| `--wood-line` | `#3a2212` | Heavy borders |
 | `--bg-card-pixel` | `#b8a080` | Login card background |
 
 ### Fonts
@@ -44,7 +48,7 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 - **`.card`** — Parchment background, 3px pixel border, hard shadow
 - **`.stat-card`** — WANTED poster style, rotated, star ornament, hover lift
 - **`.data-table`** — Dark wood header, dashed row borders, alternating rows
-- **`.modal`** — Parchment, double border, slide-up animation
+- **`.modal`** — Native `<dialog>` (`components/Modal.tsx`), parchment, double border
 - **`.btn-primary`** — Dark wood, pixel font, hard shadow, active pushes down
 - **`.btn-secondary`** — Leather, pixel font, matching interaction
 - **`.field input`** — Parchment, 3px pixel border, inset hard shadow
@@ -52,6 +56,12 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 - **`.empty-state`** — Centered, dashed border, italic description
 - **`.badge-on` / `.badge-off`** — Status badges
 - **`.toast`** — Border-left accent, slide-in animation
+- **`.stamp`** — Severity (`sev-*`) and scan status (`status-*`) labels
+- **`.tabs`, `.toolbar`, `.control`** — Tabs and filter rows
+- **`.board`, `.wanted`, `.tally`** — Dashboard "Most Wanted" board and severity counts
+- **`.data-table.stack`** — One card per row on phones; each cell needs `data-label`
+- Icons are pixel art SVGs in `components/PixelIcon.tsx` (no emoji)
+- Shared pieces: `components/ui.tsx`, `components/tables.tsx`, `lib/{types,format,hooks}.ts`
 
 ### Image Paths (public/western/)
 | File | Usage |
@@ -73,19 +83,22 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 | Page | Route | Status |
 |------|-------|--------|
 | Login | `/login` | ✅ Pixel art Wild West theme (reference) |
-| Dashboard | `/dashboard` | ✅ Stats grid, sync button |
-| Projects | `/projects` | ✅ Paginated project list, scan/sync |
-| Project Detail | `/projects/:id` | ✅ Tabs (findings, dependencies, branches, history), LLM summary |
+| Dashboard | `/dashboard` | ✅ Most Wanted board, severity tally, scans, stat posters, sync |
+| Projects | `/projects` | ✅ Search, status filter, sort, scan and cancel per project |
+| Project Detail | `/projects/:id` | ✅ Tabs (findings, dependencies, external sources, branches, history), LLM summary |
 | Findings | `/findings` | ✅ Findings + dependencies tabs, filters |
+| External Sources | `/external-sources` | ✅ Sources found, trusted hosts, CSV export |
 | GitLab Connections | `/gitlab-connections` | ✅ CRUD, test connection |
 | LLM Providers | `/llm-providers` | ✅ CRUD, verify_tls toggle |
 | Profile | `/profile` | ✅ Update username, change password |
 | Admin Users | `/admin/users` | ✅ CRUD, password reset, project access |
 
+Filters and tabs are kept in the URL. Project lists and scan states refresh by themselves while a scan runs.
+
 ### Infrastructure
 - ✅ Shared CSS design tokens (pixel borders/shadows/fonts)
 - ✅ All pages use unified Wild West pixel theme
-- ✅ Responsive breakpoints (1024px, 768px, 480px)
+- ✅ Responsive breakpoints (960px, 900px, 768px, 760px, 480px)
 
 ---
 
@@ -97,17 +110,19 @@ All findings in `SECURITY-REVIEW.md` (S-01 to S-15) were addressed, at the owner
 - `cmd/secman/main.go` was rewritten (the original was never committed).
 - Tests: `go test ./...` (needs CGO; `TEST_POSTGRES_DSN` runs the API tests on PostgreSQL). There are no frontend tests.
 
+## UI and bug fixes (2026-12-30)
+Requested by the owner, including backend changes.
+- Fixed: findings order by severity, dashboard dependency count, per-project scan cancel, scan history per project, LLM endpoints that already end in `/v1`, project scan status.
+- External Sources routes are registered again (lost in a merge) and now require sign-in.
+- Checked: `go test -race ./...`, API tests on PostgreSQL 18, frontend build and lint, browser walkthrough (desktop, tablet and phone widths) and the production build behind nginx with its CSP.
+
 ## Remaining / Not Started
 - All planned pages are implemented.
+- Finding status (triage) cannot be changed: there is no API for it.
 
-### Known bugs (not security, not fixed)
-- Findings sort by severity alphabetically, so critical ones come last.
-- The dashboard dependency count is always 0 (the `dependencies` table is never filled).
-- "Cancel" on one row of the Projects page cancels every scan.
-- LLM endpoint: the server appends `/v1/chat/completions`, so a URL ending in `/v1` (as the form's placeholder suggests) is wrong.
-- Only the first GitLab connection is used.
-- Scan history on the project page paginates all projects' jobs, then filters.
-- The supply-chain "malicious / typosquat" check has false positives.
+### Known limits
+- Only the first (oldest) GitLab connection is used.
+- Threat list in `internal/scanner/patterns.go`: `solc`, `bs4`, `uuidv4`, `uuidv7` look like legitimate packages, and `rc`, `coa`, `colors`, `faker`, `node-ipc` are flagged at every version.
 
 ---
 

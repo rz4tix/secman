@@ -2,8 +2,9 @@ package scanner
 
 import (
 "encoding/json"
-"fmt"
+"path"
 "path/filepath"
+"regexp"
 "strings"
 
 "github.com/rz4tix/secman/internal/database"
@@ -100,45 +101,89 @@ findings = append(findings, ds.analyzeDependency(projectID, scanJobID, filePath,
 return findings
 }
 
+// A requirement is a name, optional extras and then constraints or a URL.
+var requirementName = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)$`)
+
 // scanRequirements parses pip requirements.txt.
 func (ds *DependencyScanner) scanRequirements(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
 for _, line := range splitLines(content) {
+line, _, _ = strings.Cut(line, " #")
 line = strings.TrimSpace(line)
 if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
 continue
 }
-parts := strings.SplitN(line, "==", 2)
-name := strings.TrimSpace(parts[0])
-version := ""
-if len(parts) == 2 {
-version = strings.TrimSpace(parts[1])
+name, version := "", ""
+if m := requirementName.FindStringSubmatch(line); m != nil && !strings.HasPrefix(m[2], "+") && !strings.HasPrefix(m[2], ":") {
+name = m[1]
+version, _, _ = strings.Cut(m[2], ";")
+version = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(version), "=="), "@"))
+} else if strings.Contains(line, "://") {
+// A bare URL: the package is named after "#egg=" or the last path part.
+address, egg, _ := strings.Cut(line, "#egg=")
+if name = egg; name == "" {
+name = strings.TrimSuffix(path.Base(strings.TrimRight(address, "/")), ".git")
+}
+version = line
 }
 findings = append(findings, ds.analyzeDependency(projectID, scanJobID, filePath, name, version, "pip")...)
 }
 return findings
 }
 
-// scanGoMod parses go.mod for dependencies.
+// scanGoMod parses go.mod for dependencies. Only require lines name them: the
+// module, go, toolchain and replace lines are about other things.
 func (ds *DependencyScanner) scanGoMod(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
+if filepath.Base(filePath) == "go.sum" {
+return ds.scanGoSum(projectID, scanJobID, filePath, content)
+}
 var findings []models.DependencyFinding
+inRequire := false
 for _, line := range splitLines(content) {
-line = strings.TrimSpace(line)
-if strings.HasPrefix(line, "require (") || strings.HasPrefix(line, "require ") {
+line, _, _ = strings.Cut(line, "//")
+fields := strings.Fields(line)
+if len(fields) == 0 {
 continue
 }
-parts := strings.Fields(line)
-if len(parts) >= 2 && !strings.HasPrefix(line, "//") && !strings.HasPrefix(line, "(") && !strings.HasPrefix(line, ")") {
-name := parts[0]
-version := strings.TrimSuffix(parts[len(parts)-1], "// indirect")
-version = strings.TrimSpace(version)
-if version != "" && !strings.HasPrefix(version, "//") {
-findings = append(findings, ds.analyzeDependency(projectID, scanJobID, filePath, name, version, "go")...)
+switch {
+case inRequire && fields[0] == ")":
+inRequire = false
+continue
+case fields[0] == "require" && len(fields) >= 2 && fields[1] == "(":
+inRequire = true
+continue
+case fields[0] == "require":
+fields = fields[1:]
+case !inRequire:
+continue
 }
+if len(fields) >= 2 {
+findings = append(findings, ds.analyzeDependency(projectID, scanJobID, filePath, fields[0], fields[1], "go")...)
 }
 }
 return findings
 }
+
+// scanGoSum reads the module versions of go.sum, which lists each one twice.
+func (ds *DependencyScanner) scanGoSum(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
+var findings []models.DependencyFinding
+seen := map[string]bool{}
+for _, line := range splitLines(content) {
+fields := strings.Fields(line)
+if len(fields) != 3 {
+continue
+}
+version := strings.TrimSuffix(fields[1], "/go.mod")
+if key := fields[0] + "@" + version; !seen[key] {
+seen[key] = true
+findings = append(findings, ds.analyzeDependency(projectID, scanJobID, filePath, fields[0], version, "go")...)
+}
+}
+return findings
+}
+
+// A gem can be taken from a repository instead of the registry.
+var gemSource = regexp.MustCompile(`\b(git|github):\s*['"]([^'"]+)['"]`)
 
 // scanGemfile parses Gemfile for dependencies.
 func (ds *DependencyScanner) scanGemfile(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
@@ -152,6 +197,12 @@ name := strings.Trim(strings.TrimPrefix(parts[0], "gem "), "'\" ")
 version := ""
 if len(parts) >= 2 {
 version = strings.Trim(strings.TrimPrefix(parts[1], "'"), "'\" ")
+}
+if m := gemSource.FindStringSubmatch(line); m != nil {
+version = m[1] + ":" + m[2]
+if strings.Contains(m[2], "://") || strings.HasPrefix(m[2], "git@") {
+version = "git+" + m[2]
+}
 }
 findings = append(findings, ds.analyzeDependency(projectID, scanJobID, filePath, name, version, "rubygems")...)
 }
@@ -318,12 +369,13 @@ return findings
 func (ds *DependencyScanner) scanSourceFile(projectID, scanJobID int64, filePath, ext string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
 lines := strings.Split(string(content), "\n")
+inGoImports := false
 
 for lineNum, line := range lines {
 trimmed := strings.TrimSpace(line)
 
 switch ext {
-case ".js", ".jsx", ".ts", ".tsx":
+case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs":
 // import ... from 'package' or require('package')
 if strings.HasPrefix(trimmed, "import ") || strings.HasPrefix(trimmed, "const ") || strings.HasPrefix(trimmed, "let ") || strings.HasPrefix(trimmed, "var ") {
 if strings.Contains(trimmed, " require(") || strings.Contains(trimmed, " require (") {
@@ -345,9 +397,14 @@ findings = append(findings, ds.extractPythonImport(projectID, scanJobID, filePat
 }
 
 case ".go":
-// import "package"
-if strings.HasPrefix(trimmed, "import ") || strings.HasPrefix(trimmed, "import (") {
-findings = append(findings, ds.extractGoImport(projectID, scanJobID, filePath, lineNum+1, line, lines, "go")...)
+// import "package", alone or in a block
+switch {
+case strings.HasPrefix(trimmed, "import ("):
+inGoImports = true
+case inGoImports && strings.HasPrefix(trimmed, ")"):
+inGoImports = false
+case inGoImports || strings.HasPrefix(trimmed, "import "):
+findings = append(findings, ds.extractGoImport(projectID, scanJobID, filePath, lineNum+1, trimmed, "go")...)
 }
 
 case ".java":
@@ -398,16 +455,7 @@ end := strings.IndexAny(rest[start+1:], "'\"")
 if end < 0 {
 return nil
 }
-pkgName := rest[start+1 : start+1+end]
-if !strings.HasPrefix(pkgName, ".") && !strings.HasPrefix(pkgName, "/") {
-// It's an external package
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for i := range f {
-f[i].LineNumber = lineNum
-}
-return f
-}
-return nil
+return ds.analyzeImport(projectID, scanJobID, filePath, lineNum, rest[start+1:start+1+end], ecosystem)
 }
 
 func (ds *DependencyScanner) extractImportDep(projectID, scanJobID int64, filePath string, lineNum int, line, ecosystem string) []models.DependencyFinding {
@@ -425,15 +473,7 @@ end := strings.IndexAny(rest[start+1:], "'\"")
 if end < 0 {
 return nil
 }
-pkgName := rest[start+1 : start+1+end]
-if !strings.HasPrefix(pkgName, ".") && !strings.HasPrefix(pkgName, "/") {
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for i := range f {
-f[i].LineNumber = lineNum
-}
-return f
-}
-return nil
+return ds.analyzeImport(projectID, scanJobID, filePath, lineNum, rest[start+1:start+1+end], ecosystem)
 }
 
 func (ds *DependencyScanner) extractDynamicImport(projectID, scanJobID int64, filePath string, lineNum int, line, ecosystem string) []models.DependencyFinding {
@@ -450,104 +490,52 @@ end := strings.IndexAny(rest[start+1:], "'\"")
 if end < 0 {
 return nil
 }
-pkgName := rest[start+1 : start+1+end]
-if !strings.HasPrefix(pkgName, ".") && !strings.HasPrefix(pkgName, "/") {
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for i := range f {
-f[i].LineNumber = lineNum
-}
-return f
-}
-return nil
+return ds.analyzeImport(projectID, scanJobID, filePath, lineNum, rest[start+1:start+1+end], ecosystem)
 }
 
 func (ds *DependencyScanner) extractPythonImport(projectID, scanJobID int64, filePath string, lineNum int, line, ecosystem string) []models.DependencyFinding {
-// import X, from X import Y
-line = strings.TrimSuffix(line, "\\n")
-line = strings.TrimSuffix(line, "\n")
-rest := strings.TrimPrefix(line, "from ")
-if rest != line {
+line, _, _ = strings.Cut(line, "#")
+var modules []string
+if rest, ok := strings.CutPrefix(line, "from "); ok {
 // from X import Y
-parts := strings.Fields(rest)
-if len(parts) > 0 {
-pkgName := strings.Split(parts[0], ".")[0] // top-level package only
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for i := range f {
-f[i].LineNumber = lineNum
+if fields := strings.Fields(rest); len(fields) > 0 {
+modules = fields[:1]
 }
-return f
-}
-} else {
-rest = strings.TrimPrefix(line, "import ")
-if rest != line {
-parts := strings.Split(rest, ",")
-for _, p := range parts {
-fields := strings.Fields(p)
-if len(fields) == 0 {
-continue
-}
-pkgName := strings.Split(fields[0], ".")[0]
-if pkgName != "" {
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for i := range f {
-f[i].LineNumber = lineNum
-}
-return f
+} else if rest, ok := strings.CutPrefix(line, "import "); ok {
+// import X, Y as Z
+for _, part := range strings.Split(rest, ",") {
+if fields := strings.Fields(part); len(fields) > 0 {
+modules = append(modules, fields[0])
 }
 }
-}
-}
-return nil
 }
 
-func (ds *DependencyScanner) extractGoImport(projectID, scanJobID int64, filePath string, lineNum int, currentLine string, allLines []string, ecosystem string) []models.DependencyFinding {
 var findings []models.DependencyFinding
-trimmed := strings.TrimSpace(currentLine)
-
-if strings.HasPrefix(trimmed, "import (") {
-// Multi-line import block
-for i := lineNum; i < len(allLines); i++ {
-impLine := strings.TrimSpace(allLines[i])
-if impLine == ")" {
-break
-}
-if strings.HasPrefix(impLine, "\"") || strings.Contains(impLine, "\"") {
-start := strings.Index(impLine, "\"")
-end := strings.LastIndex(impLine, "\"")
-if start >= 0 && end > start+1 {
-pkgName := impLine[start+1 : end]
-if !strings.HasPrefix(pkgName, "golang.org/") && !strings.HasPrefix(pkgName, ".") {
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for j := range f {
-f[j].LineNumber = i + 1
-}
-findings = append(findings, f...)
-}
-}
-}
-}
-} else if strings.HasPrefix(trimmed, "import ") && strings.Contains(trimmed, "\"") {
-// Single-line import
-start := strings.Index(trimmed, "\"")
-end := strings.LastIndex(trimmed, "\"")
-if start >= 0 && end > start+1 {
-pkgName := trimmed[start+1 : end]
-if !strings.HasPrefix(pkgName, "golang.org/") && !strings.HasPrefix(pkgName, ".") {
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for j := range f {
-f[j].LineNumber = lineNum
-}
-findings = append(findings, f...)
-}
-}
+for _, module := range modules {
+top, _, _ := strings.Cut(module, ".") // the top-level package; "" for a relative import
+findings = append(findings, ds.analyzeImport(projectID, scanJobID, filePath, lineNum, top, ecosystem)...)
 }
 return findings
+}
+
+// extractGoImport reads the quoted path of one import.
+func (ds *DependencyScanner) extractGoImport(projectID, scanJobID int64, filePath string, lineNum int, line, ecosystem string) []models.DependencyFinding {
+_, rest, ok := strings.Cut(line, `"`)
+if !ok {
+return nil
+}
+pkgName, _, ok := strings.Cut(rest, `"`)
+if !ok || strings.HasPrefix(pkgName, "golang.org/") {
+return nil
+}
+return ds.analyzeImport(projectID, scanJobID, filePath, lineNum, pkgName, ecosystem)
 }
 
 func (ds *DependencyScanner) extractJavaImport(projectID, scanJobID int64, filePath string, lineNum int, line, ecosystem string) []models.DependencyFinding {
 line = strings.TrimSuffix(line, ";")
 rest := strings.TrimPrefix(line, "import ")
 if rest != line {
+rest = strings.TrimPrefix(rest, "static ")
 if strings.HasPrefix(rest, "java.") || strings.HasPrefix(rest, "javax.") || strings.HasPrefix(rest, "jdk.") ||
 strings.HasPrefix(rest, "sun.") || strings.HasPrefix(rest, "org.w3c.") || strings.HasPrefix(rest, "org.xml.") {
 return nil // skip standard library
@@ -608,16 +596,8 @@ return nil
 }
 // Extract top-level crate
 pkgName := strings.Split(rest, "::")[0]
-pkgName = strings.TrimSpace(pkgName)
-if pkgName == "" || pkgName == "std" || pkgName == "core" || pkgName == "alloc" {
-return nil
-}
-
-f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
-for i := range f {
-f[i].LineNumber = lineNum
-}
-return f
+pkgName = strings.TrimSuffix(strings.TrimSpace(pkgName), ";")
+return ds.analyzeImport(projectID, scanJobID, filePath, lineNum, pkgName, ecosystem)
 }
 
 func (ds *DependencyScanner) extractPHPUse(projectID, scanJobID int64, filePath string, lineNum int, line, ecosystem string) []models.DependencyFinding {
@@ -637,310 +617,6 @@ f[i].LineNumber = lineNum
 return f
 }
 return nil
-}
-
-// analyzeDependency checks a single dependency against known malicious lists, typosquatting, and suspicious patterns.
-func (ds *DependencyScanner) analyzeDependency(projectID, scanJobID int64, filePath, name, version, ecosystem string) []models.DependencyFinding {
-var findings []models.DependencyFinding
-
-cleanName := boundedText(strings.TrimSpace(name))
-version = boundedText(version)
-if cleanName == "" {
-return nil
-}
-
-// 1. Check known malicious packages list
-for _, malicious := range knownMaliciousPackages {
-if malicious.Ecosystem != ecosystem {
-continue
-}
-if strings.EqualFold(cleanName, malicious.Name) ||
-strings.Contains(strings.ToLower(cleanName), strings.ToLower(malicious.Name)) {
-riskLevel := DependencyRisk(malicious.RiskLevel)
-findings = append(findings, models.DependencyFinding{
-ProjectID:          projectID,
-ScanJobID:          scanJobID,
-FilePath:           filePath,
-DependencyName:     cleanName,
-DependencyType:     ecosystem,
-VersionSpecified:   version,
-RiskLevel:          riskLevel,
-RiskReason:         malicious.Description,
-IsMalicious:        true,
-KnownMaliciousMatch: malicious.Name,
-})
-return findings // No need to check further if it's known malicious
-}
-}
-
-// 2. Check suspicious patterns in name
-for _, pattern := range suspiciousPkgPatterns {
-if strings.Contains(strings.ToLower(cleanName), strings.ToLower(pattern.Pattern)) {
-findings = append(findings, models.DependencyFinding{
-ProjectID:        projectID,
-ScanJobID:        scanJobID,
-FilePath:         filePath,
-DependencyName:   cleanName,
-DependencyType:   ecosystem,
-VersionSpecified: version,
-RiskLevel:        DependencyRisk(pattern.RiskLevel),
-RiskReason:       pattern.Description,
-IsMalicious:      false,
-})
-break
-}
-}
-
-if len(findings) > 0 {
-return findings
-}
-
-// 3. Check typosquatting against popular packages
-popular, ok := popularPackages[ecosystem]
-if !ok {
-return nil
-}
-
-for _, popularPkg := range popular {
-if strings.EqualFold(cleanName, popularPkg) {
-continue // Exact match is legitimate
-}
-if isTyposquatting(cleanName, popularPkg) {
-findings = append(findings, models.DependencyFinding{
-ProjectID:        projectID,
-ScanJobID:        scanJobID,
-FilePath:         filePath,
-DependencyName:   cleanName,
-DependencyType:   ecosystem,
-VersionSpecified: version,
-RiskLevel:        models.DependencyRiskHigh,
-RiskReason:       fmt.Sprintf("Typosquatting of popular package '%s' — possible supply-chain attack", popularPkg),
-IsMalicious:      false,
-})
-return findings
-}
-}
-
-// 4. Check for personal/individual developer repo patterns
-// Detects dependencies that might come from a developer's personal repository
-// which could later be claimed for payment if the developer leaves
-if isPersonalRepoPackage(cleanName, version) {
-findings = append(findings, models.DependencyFinding{
-ProjectID:        projectID,
-ScanJobID:        scanJobID,
-FilePath:         filePath,
-DependencyName:   cleanName,
-DependencyType:   ecosystem,
-VersionSpecified: version,
-RiskLevel:        models.DependencyRiskMedium,
-RiskReason:       "Package name matches personal/individual developer patterns — possible personal repo dependency",
-IsMalicious:      false,
-})
-}
-
-return findings
-}
-
-// isPersonalRepoPackage checks if a package name matches patterns commonly used by
-// individual developers for personal projects (not official/organizational packages).
-// This helps detect dependencies that a developer may have created personally and
-// could later claim ownership/payment for.
-func isPersonalRepoPackage(name, version string) bool {
-lower := strings.ToLower(name)
-
-// Common personal/individual naming patterns:
-personalPatterns := []string{
-"-util", "-utils", "-helper", "-helpers", "-lib", "-libs",
-"-tool", "-tools", "-kit", "-custom", "-private",
-"-dev", "-test", "-playground", "-sandbox", "-scratch",
-"-draft", "-experiment", "-trial", "-prototype",
-"-mono", "-micro", "-boilerplate", "-starter", "-template",
-"-play", "-demo", "-sample", "-tutorial", "-example",
-"-internal", "-personal", "-my", "-own",
-"-fork", "-patch", "-hack", "-unofficial",
-// Common firstname/lastname separator patterns
-".utils", ".helpers", ".tools", ".lib",
-// Personal project markers
-"_test", "_dev", "_private",
-}
-
-for _, p := range personalPatterns {
-if strings.Contains(lower, p) {
-return true
-}
-}
-
-// Check for single-word names that look like usernames (typical for personal repos)
-// e.g., "johndoe-utils", "johns-lib" -> contains developer-like segments
-words := strings.FieldsFunc(lower, func(r rune) bool {
-return r == '-' || r == '_' || r == '.'
-})
-
-for _, word := range words {
-// Very short words are likely not usernames
-if len(word) < 3 {
-continue
-}
-// Check if word looks like a name with common developer suffixes
-if strings.HasSuffix(word, "dev") || strings.HasSuffix(word, "app") ||
-strings.HasSuffix(word, "pro") || strings.HasSuffix(word, "io") ||
-strings.HasSuffix(word, "lab") {
-return true
-}
-// Check for names containing numbers (common in forked/personal repos)
-if containsDigits(word) && !isVersionLike(word) {
-return true
-}
-}
-
-// Check version string for git references to personal accounts
-if strings.Contains(version, "github.com/") {
-parts := strings.Split(version, "/")
-// github.com/{user}/{repo}
-for i, part := range parts {
-if part == "github.com" && i+2 < len(parts) {
-user := parts[i+1]
-// Single-word user names without org prefixes are suspicious
-if !strings.Contains(user, "/") && !strings.Contains(user, ".") {
-return true
-}
-}
-}
-}
-
-// Check for packages installed directly from source control URLs (not from registries)
-if strings.HasPrefix(version, "git+") || strings.HasPrefix(version, "git://") ||
-strings.HasPrefix(version, "http://") || strings.HasPrefix(version, "https://") {
-return true
-}
-
-return false
-}
-
-// containsDigits checks if a string contains any digit characters.
-func containsDigits(s string) bool {
-for _, c := range s {
-if c >= '0' && c <= '9' {
-return true
-}
-}
-return false
-}
-
-// isVersionLike checks if a string looks like a semver version.
-func isVersionLike(s string) bool {
-parts := strings.Split(s, ".")
-if len(parts) >= 2 {
-for _, p := range parts {
-if !containsOnlyDigits(p) {
-return false
-}
-}
-return true
-}
-return false
-}
-
-// containsOnlyDigits checks if a string contains only digits.
-func containsOnlyDigits(s string) bool {
-if len(s) == 0 {
-return false
-}
-for _, c := range s {
-if c < '0' || c > '9' {
-return false
-}
-}
-return true
-}
-
-// isTyposquatting checks if a name is a typosquatting variant of a popular package.
-func isTyposquatting(name, popular string) bool {
-n1 := strings.ToLower(name)
-n2 := strings.ToLower(popular)
-
-if n1 == n2 {
-return false // exact match is not squating
-}
-
-// Every rule below needs the lengths to be within 2 of each other. Stopping here
-// also avoids the memory the edit distance would take for a long name.
-if len(n1) > len(n2)+2 || len(n2) > len(n1)+2 {
-return false
-}
-
-// Levenshtein distance ≤ 2 counts as typosquatting
-if levenshteinDistance(n1, n2) <= 2 {
-return true
-}
-
-// Check common typosquatting techniques:
-// 1. Double letters (gulpp vs gulp)
-if strings.HasPrefix(n1, n2) && len(n1) == len(n2)+1 && n1[len(n2):] == string(n2[len(n2)-1]) {
-return true
-}
-// 2. Missing letters (lodahs vs lodash)
-if strings.HasPrefix(n2, n1) && len(n2) == len(n1)+1 {
-return true
-}
-// 3. Substitution with similar characters (rn vs m, etc.)
-if len(n1) == len(n2) {
-diffs := 0
-for i := 0; i < len(n1); i++ {
-if n1[i] != n2[i] {
-diffs++
-}
-}
-if diffs == 1 {
-return true
-}
-}
-
-return false
-}
-
-// levenshteinDistance computes the edit distance between two strings.
-func levenshteinDistance(s, t string) int {
-if len(s) == 0 {
-return len(t)
-}
-if len(t) == 0 {
-return len(s)
-}
-
-d := make([][]int, len(s)+1)
-for i := range d {
-d[i] = make([]int, len(t)+1)
-d[i][0] = i
-}
-for j := 0; j <= len(t); j++ {
-d[0][j] = j
-}
-
-for i := 1; i <= len(s); i++ {
-for j := 1; j <= len(t); j++ {
-cost := 1
-if s[i-1] == t[j-1] {
-cost = 0
-}
-d[i][j] = min3(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1]+cost)
-}
-}
-return d[len(s)][len(t)]
-}
-
-// min3 returns the minimum of three integers.
-func min3(a, b, c int) int {
-if a < b {
-if a < c {
-return a
-}
-return c
-}
-if b < c {
-return b
-}
-return c
 }
 
 // --- Helper functions ---

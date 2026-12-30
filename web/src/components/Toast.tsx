@@ -22,9 +22,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const addToast = useCallback((message: string, type: Toast['type'] = 'info') => {
     const id = nextId++;
     setToasts((prev) => [...prev, { id, message, type }]);
+    // Errors stay longer: they usually take longer to read.
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4000);
+    }, type === 'error' ? 8000 : 4000);
   }, []);
 
   const removeToast = useCallback((id: number) => {
@@ -34,14 +35,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={{ toasts, addToast, removeToast }}>
       {children}
-      <div className="toast-container">
+      <div className="toast-container" aria-live="polite">
         {toasts.map((t) => (
-          <div key={t.id} className={`toast toast-${t.type}`} onClick={() => removeToast(t.id)}>
-            <span className="toast-icon">
-              {t.type === 'success' ? '✓' : t.type === 'error' ? '✕' : 'ℹ'}
+          <button type="button" key={t.id} className={`toast toast-${t.type}`} title="Dismiss" onClick={() => removeToast(t.id)}>
+            <span className="toast-icon" aria-hidden="true">
+              {t.type === 'success' ? '✓' : t.type === 'error' ? '✕' : 'i'}
             </span>
             <span>{t.message}</span>
-          </div>
+          </button>
         ))}
       </div>
     </ToastContext.Provider>

@@ -51,6 +51,7 @@ func NewRouter(db *database.DB, authService *auth.Service, cfg *config.Config) h
 	llmProviderHandler := handlers.NewLLMProviderHandler(db)
 	scanHandler := handlers.NewScanHandler(db, access)
 	userHandler := handlers.NewUserHandler(authService)
+	externalHandler := handlers.NewExternalSourceHandler(db, access)
 
 	// Public routes (no access token required). Refresh and logout are
 	// authenticated by the refresh cookie.
@@ -83,6 +84,11 @@ func NewRouter(db *database.DB, authService *auth.Service, cfg *config.Config) h
 
 		r.Get("/api/v1/findings", scanHandler.ListFindings)
 		r.Get("/api/v1/dependencies", scanHandler.ListDependencies)
+
+		r.Get("/api/v1/external-source/findings", externalHandler.ListFindings)
+		r.Get("/api/v1/external-source/projects/{id}/findings", externalHandler.ListProjectFindings)
+		r.Get("/api/v1/external-source/allowlist", externalHandler.ListAllowlist)
+		r.Get("/api/v1/external-source/export", externalHandler.ExportCSV)
 	})
 
 	// Admin-only routes
@@ -119,9 +125,15 @@ func NewRouter(db *database.DB, authService *auth.Service, cfg *config.Config) h
 		r.Post("/api/v1/projects/sync", scanHandler.SyncProjects)
 		r.Post("/api/v1/projects/scan-all", scanHandler.ScanAll)
 		r.Post("/api/v1/projects/{id}/scan", scanHandler.TriggerScan)
+		r.Post("/api/v1/projects/{id}/cancel", scanHandler.CancelProjectScans)
 		r.Post("/api/v1/projects/{id}/llm-summary", llmProviderHandler.GenerateSummary)
 		r.Post("/api/v1/scan-jobs/{id}/cancel", scanHandler.CancelScanJob)
 		r.Post("/api/v1/scan-jobs/cancel-all", scanHandler.CancelAllScanJobs)
+
+		// What external source scans look for, and running one
+		r.Post("/api/v1/external-source/allowlist", externalHandler.CreateAllowlist)
+		r.Delete("/api/v1/external-source/allowlist/{id}", externalHandler.DeleteAllowlist)
+		r.Post("/api/v1/external-source/projects/{id}/scan", externalHandler.TriggerExternalSourceScan)
 	})
 
 	return r

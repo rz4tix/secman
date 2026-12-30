@@ -1,671 +1,409 @@
-import { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useState, type ReactNode } from 'react';
+import { Link, useParams } from 'react-router-dom';
 import api from '../api/client';
-import { useToast } from '../components/Toast';
 import { useAuth } from '../contexts/AuthContext';
+import { useToast } from '../components/Toast';
 import Pagination from '../components/Pagination';
-
-interface Project {
-  id: number;
-  name: string;
-  path_with_namespace: string;
-  web_url: string;
-  default_branch: string;
-  description: string;
-  scan_status: string;
-  last_scanned_at: string | null;
-}
-
-interface BranchInfo {
-  name: string;
-  default: boolean;
-  scan_status: string;
-  last_scanned_at: string | null;
-}
-
-interface Finding {
-  id: number;
-  project_id: number;
-  type: string;
-  severity: string;
-  title: string;
-  description: string;
-  file_path: string;
-  line_number: number | null;
-  branch: string;
-  status: string;
-  created_at: string;
-}
-
-interface ScanJob {
-  id: number;
-  project_id: number;
-  branch: string;
-  status: string;
-  started_at: string | null;
-  completed_at: string | null;
-  error_message: string;
-  created_at: string;
-  project_name: string;
-}
-
-interface DependencyFinding {
-  id: number;
-  project_id: number;
-  scan_job_id: number;
-  file_path: string;
-  line_number: number;
-  dependency_name: string;
-  dependency_type: string;
-  version_specified: string;
-  risk_level: string;
-  risk_reason: string;
-  is_malicious: boolean;
-  known_malicious_match: string;
-  created_at: string;
-}
-
-const statusBadge = (status: string) => {
-  const colors: Record<string, { bg: string; fg: string }> = {
-    completed: { bg: 'rgba(52,211,153,0.15)', fg: '#34d399' },
-    scanning: { bg: 'rgba(79,140,255,0.15)', fg: '#60a5fa' },
-    pending: { bg: 'rgba(251,191,36,0.15)', fg: '#fbbf24' },
-    failed: { bg: 'rgba(248,113,113,0.15)', fg: '#f87171' },
-    skipped: { bg: 'rgba(90,95,117,0.2)', fg: '#9096ad' },
-    cancelled: { bg: 'rgba(160,120,200,0.15)', fg: '#a078c8' },
-  };
-  const c = colors[status] || { bg: 'rgba(90,95,117,0.2)', fg: '#9096ad' };
-  return (
-    <span style={{
-      background: c.bg, color: c.fg, padding: '3px 10px', borderRadius: 20,
-      fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.3px'
-    }}>
-      {status}
-    </span>
-  );
-};
-
-const severityColors: Record<string, { bg: string; fg: string }> = {
-  critical: { bg: 'rgba(239,68,68,0.2)', fg: '#ef4444' },
-  high: { bg: 'rgba(248,113,113,0.15)', fg: '#f87171' },
-  medium: { bg: 'rgba(251,191,36,0.15)', fg: '#fbbf24' },
-  low: { bg: 'rgba(90,95,117,0.2)', fg: '#9096ad' },
-};
-
-const riskColors: Record<string, { bg: string; fg: string }> = {
-  critical: { bg: 'rgba(185,28,28,0.25)', fg: '#dc2626' },
-  high: { bg: 'rgba(239,68,68,0.2)', fg: '#ef4444' },
-  medium: { bg: 'rgba(251,191,36,0.15)', fg: '#fbbf24' },
-  low: { bg: 'rgba(90,95,117,0.2)', fg: '#9096ad' },
-};
-
-const severityBadge = (sev: string) => {
-  const c = severityColors[sev] || severityColors.low;
-  return (
-    <span style={{
-      background: c.bg, color: c.fg, padding: '2px 8px', borderRadius: 12,
-      fontSize: 11, fontWeight: 600, textTransform: 'uppercase'
-    }}>
-      {sev}
-    </span>
-  );
-};
-
-const riskBadge = (level: string) => {
-  const c = riskColors[level] || riskColors.low;
-  return (
-    <span style={{
-      background: c.bg, color: c.fg, padding: '2px 8px', borderRadius: 12,
-      fontSize: 11, fontWeight: 600, textTransform: 'uppercase'
-    }}>
-      {level}
-    </span>
-  );
-};
-
-const typeIcons: Record<string, string> = {
-  vulnerable_dependency: '📦',
-  hardcoded_secret: '🔑',
-  missing_encryption: '🔒',
-  misconfiguration: '⚙️',
-};
-
-const ecosystemIcons: Record<string, string> = {
-  npm: '⬡', pip: '🐍', go: '🔷', rubygems: '💎',
-  maven: '☕', gradle: '🏗️', cargo: '🦀', composer: '🐘', nuget: '🔷',
-};
+import { DependencyTable, FindingsTable, SourcesTable } from '../components/tables';
+import {
+  EmptyState, LoadError, Loading, PageHeader, ScanStatus, SearchBox, Select, Tabs,
+} from '../components/ui';
+import {
+  ECOSYSTEMS, SEVERITIES, capitalize, errorMessage, formatDateTime, isActive, plural, webURL, withQuery,
+} from '../lib/format';
+import { useApi, useDebounced, useFilters, usePolling } from '../lib/hooks';
+import type {
+  Branch, DependencyPage, ExternalSource, Finding, Page, Project, ScanJob,
+} from '../lib/types';
 
 const perPage = 20;
 
+const TABS = ['findings', 'dependencies', 'sources', 'branches', 'history'] as const;
+type TabID = (typeof TABS)[number];
+
+const severityOptions: [string, string][] = [
+  ['', 'Any severity'], ...SEVERITIES.map((s): [string, string] => [s, capitalize(s)]),
+];
+
 export default function ProjectDetail() {
-  const { id } = useParams<{ id: string }>();
-  const navigate = useNavigate();
+  const { id = '' } = useParams<{ id: string }>();
+  // A new project starts with fresh state, never showing the previous one.
+  return <ProjectView key={id} id={id} />;
+}
+
+function ProjectView({ id }: { id: string }) {
   const { addToast } = useToast();
   const isAdmin = useAuth().user?.role === 'admin';
-
-  const [project, setProject] = useState<Project | null>(null);
-  const [branches, setBranches] = useState<BranchInfo[]>([]);
-  const [findings, setFindings] = useState<Finding[]>([]);
-  const [deps, setDeps] = useState<DependencyFinding[]>([]);
-  const [scanJobs, setScanJobs] = useState<ScanJob[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [scanning, setScanning] = useState(false);
-  const [activeTab, setActiveTab] = useState<'findings' | 'dependencies' | 'branches' | 'history'>('findings');
-
-  // Pagination state
-  const [fPage, setFPage] = useState(1);
-  const [fTotal, setFTotal] = useState(0);
-  const [fTotalPages, setFTotalPages] = useState(1);
-  const [dPage, setDPage] = useState(1);
-  const [dTotal, setDTotal] = useState(0);
-  const [dTotalPages, setDTotalPages] = useState(1);
-  const [hPage, setHPage] = useState(1);
-  const [hTotal, setHTotal] = useState(0);
-  const [hTotalPages, setHTotalPages] = useState(1);
+  const filters = useFilters();
+  const requested = filters.get('tab') as TabID;
+  const tab = TABS.includes(requested) ? requested : 'findings';
+  const [busy, setBusy] = useState<Set<string>>(new Set());
   const [summary, setSummary] = useState<string | null>(null);
-  const [summarizing, setSummarizing] = useState(false);
-  const [cancellingJobs, setCancellingJobs] = useState<Set<number>>(new Set());
 
-  const loadProject = async () => {
-    if (!id) return;
-    setLoading(true);
-    const results = await Promise.allSettled([
-      api.get(`/projects/${id}`),
-      api.get(`/projects/${id}/branches`),
-      api.get(`/projects/${id}/findings?page=${fPage}&per_page=${perPage}`),
-      api.get(`/dependencies?project_id=${id}&page=${dPage}&per_page=${perPage}`),
-      api.get(`/scan-jobs?page=${hPage}&per_page=${perPage}`),
-    ]);
+  const search = useDebounced(filters.get('q'));
+  const project = useApi<Project>(`/projects/${id}`);
+  const recentJobs = useApi<Page<ScanJob>>(`/scan-jobs?project_id=${id}&per_page=50`);
+  const branches = useApi<Branch[]>(`/projects/${id}/branches`);
+  // Totals for the tabs, which the filters below must not change.
+  const dependencyTotal = useApi<DependencyPage>(`/projects/${id}/dependencies?per_page=1`);
+  const sourceTotal = useApi<Page<ExternalSource>>(`/external-source/projects/${id}/findings?per_page=1`);
 
-    // Project — must succeed
-    if (results[0].status === 'rejected') {
-      addToast('Failed to load project details', 'error');
-      setLoading(false);
-      return;
-    }
-    const projRes = results[0].value;
-    setProject(projRes.data?.data || projRes.data);
+  const findings = useApi<Page<Finding>>(tab !== 'findings' ? null : withQuery(`/projects/${id}/findings`, {
+    severity: filters.get('severity'), branch: filters.get('branch'), q: search,
+    page: filters.page, per_page: perPage,
+  }));
+  const dependencies = useApi<DependencyPage>(tab !== 'dependencies' ? null : withQuery(`/projects/${id}/dependencies`, {
+    risk_level: filters.get('risk'), dependency_type: filters.get('ecosystem'),
+    malicious_only: filters.get('malicious') === 'true', q: search,
+    page: filters.page, per_page: perPage,
+  }));
+  const sources = useApi<Page<ExternalSource>>(tab !== 'sources' ? null : withQuery(`/external-source/projects/${id}/findings`, {
+    page: filters.page, per_page: perPage,
+  }));
+  const history = useApi<Page<ScanJob>>(tab !== 'history' ? null : withQuery('/scan-jobs', {
+    project_id: id, page: filters.page, per_page: perPage,
+  }));
 
-    // Branches
-    if (results[1].status === 'fulfilled') {
-      const branchesData = results[1].value.data?.data || results[1].value.data || [];
-      setBranches(Array.isArray(branchesData) ? branchesData : []);
-    }
+  const jobs = recentJobs.data?.items ?? [];
+  const checkingSources = jobs.some((j) => j.scan_type === 'external_source' && isActive(j.status));
+  const fullScan = !!project.data && isActive(project.data.scan_status);
 
-    // Findings
-    if (results[2].status === 'fulfilled') {
-      const fd = results[2].value.data?.data || results[2].value.data;
-      if (Array.isArray(fd)) {
-        setFindings(fd);
-        setFTotal(fd.length);
-        setFTotalPages(Math.ceil(fd.length / perPage) || 1);
-      } else {
-        setFindings(fd.items || []);
-        setFTotal(fd.total || 0);
-        setFTotalPages(fd.total_pages || 1);
-      }
-    }
+  const reload = () => Promise.all([
+    project.reload(), recentJobs.reload(), dependencyTotal.reload(), sourceTotal.reload(),
+    findings.reload(), dependencies.reload(), sources.reload(), history.reload(),
+    tab === 'branches' ? branches.reload() : undefined,
+  ]);
+  usePolling(fullScan || jobs.some((j) => isActive(j.status)), reload);
 
-    // Dependencies (may 404)
-    if (results[3].status === 'fulfilled') {
-      const dd = results[3].value.data?.data || results[3].value.data;
-      if (Array.isArray(dd)) {
-        setDeps(dd);
-        setDTotal(dd.length);
-        setDTotalPages(Math.ceil(dd.length / perPage) || 1);
-      } else {
-        setDeps(dd.dependencies || dd.items || []);
-        setDTotal(dd.total || 0);
-        setDTotalPages(dd.total_pages || 1);
-      }
-    } else {
-      setDeps([]);
-      setDTotal(0);
-      setDTotalPages(1);
-    }
-
-    // Scan jobs
-    if (results[4].status === 'fulfilled') {
-      const jd = results[4].value.data?.data || results[4].value.data;
-      const allJobs: ScanJob[] = jd.items || jd || [];
-      setScanJobs(allJobs.filter((j: ScanJob) => j.project_id === Number(id)));
-      setHTotal(jd.total || 0);
-      setHTotalPages(jd.total_pages || 1);
-    }
-
-    setLoading(false);
-  };
-
-  const generateSummary = async () => {
-    if (!id) return;
-    setSummarizing(true);
-    setSummary(null);
+  // Runs one action at a time per name, reports it, then refreshes the status.
+  const act = async (name: string, request: () => Promise<string | void>, failure: string) => {
+    setBusy((previous) => new Set(previous).add(name));
     try {
-      const { data } = await api.post(`/projects/${id}/llm-summary`);
-      const result = data?.data || data;
-      setSummary(result?.summary || 'No summary returned.');
-    } catch (err: any) {
-      const errMsg = err?.response?.data?.error || 'Failed to generate summary';
-      addToast(errMsg, 'error');
-      setSummary('Error: ' + errMsg);
+      const message = await request();
+      if (message) addToast(message, 'success');
+    } catch (err) {
+      addToast(errorMessage(err, failure), 'error');
     } finally {
-      setSummarizing(false);
-    }
-  };
-
-  const cancelScanJob = async (jobId: number) => {
-    setCancellingJobs((prev) => new Set(prev).add(jobId));
-    try {
-      const { data } = await api.post(`/scan-jobs/${jobId}/cancel`);
-      const msg = data?.message || 'Job cancelled';
-      addToast(msg, 'success');
-      // Reload after a short delay
-      setTimeout(loadProject, 500);
-    } catch (err: any) {
-      addToast(err?.response?.data?.error || 'Failed to cancel job', 'error');
-    } finally {
-      setCancellingJobs((prev) => {
-        const next = new Set(prev);
-        next.delete(jobId);
+      await Promise.all([project.reload(), recentJobs.reload(), history.reload()]);
+      setBusy((previous) => {
+        const next = new Set(previous);
+        next.delete(name);
         return next;
       });
     }
   };
 
-  useEffect(() => { loadProject(); }, [id, fPage, dPage, hPage]);
+  const scan = () => act('scan', async () => {
+    const { data } = await api.post(`/projects/${id}/scan`);
+    const count: number = data.data.job_count;
+    return count ? `Scan queued for ${plural(count, 'branch', 'branches')}` : 'Every branch is already queued';
+  }, 'Failed to start the scan');
 
-  const triggerScan = async () => {
-    if (!id) return;
-    setScanning(true);
-    try {
-      const { data } = await api.post(`/projects/${id}/scan`);
-      const msg = (data?.data || data)?.message || 'Scan queued';
-      addToast(msg, 'success');
-      // Reload after a short delay
-      setTimeout(loadProject, 1500);
-    } catch (err: any) {
-      addToast(err?.response?.data?.error || 'Failed to start scan', 'error');
-    } finally {
-      setScanning(false);
-    }
-  };
+  const cancelScans = () => act('cancel', async () => {
+    const { data } = await api.post(`/projects/${id}/cancel`);
+    return `Cancelled ${plural(data.data.cancelled, 'scan')}`;
+  }, 'Failed to cancel the scan');
 
-  if (loading && !project) {
-    return (
-      <div className="page-loading">
-        <div className="spinner" />
-        <p>Loading project details...</p>
-      </div>
-    );
-  }
+  const cancelJob = (job: ScanJob) => act(`job-${job.id}`, async () => {
+    await api.post(`/scan-jobs/${job.id}/cancel`);
+    return `Cancelled scan ${job.id}`;
+  }, 'Failed to cancel the scan');
 
-  if (!project) {
+  const checkSources = () => act('sources', async () => {
+    await api.post(`/external-source/projects/${id}/scan`);
+    return 'External source check queued';
+  }, 'Failed to start the check');
+
+  const summarize = () => act('summary', async () => {
+    setSummary(null);
+    const { data } = await api.post(`/projects/${id}/llm-summary`);
+    setSummary(data.data.summary || 'The model returned an empty summary.');
+  }, 'Failed to write a summary');
+
+  const back = <Link className="back-link" to="/projects">All projects</Link>;
+  const p = project.data;
+
+  if (!p) {
     return (
       <div className="page">
-        <div className="empty-state">
-          <div className="empty-icon">📦</div>
-          <h3>Project Not Found</h3>
-          <p>The requested project could not be found.</p>
-          <button className="btn-primary" onClick={() => navigate('/projects')}>Back to Projects</button>
-        </div>
+        <PageHeader title="Project" back={back} />
+        {project.error
+          ? <LoadError message={project.error} onRetry={project.reload} />
+          : <Loading>Loading project...</Loading>}
       </div>
     );
   }
 
-  // No client-side slicing needed — server already paginates findings, deps, and history
-
-  const branchFindings = (branch: string) => findings.filter(f => f.branch === branch);
-  const openFindings = findings.filter(f => f.status === 'open');
+  const gitlabURL = webURL(p.web_url);
+  const filtered = !!(filters.get('q') || filters.get('severity') || filters.get('branch'));
+  const nothingMatches = (
+    <EmptyState icon="lens" title="Nothing matches"><p>Change the search or the filters.</p></EmptyState>
+  );
+  const goToPage = (page: number) => filters.set('page', page);
 
   return (
     <div className="page">
-      <div className="page-header">
-        <div>
-          <button
-            onClick={() => navigate('/projects')}
-            style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', fontSize: 13, marginBottom: 8, padding: 0 }}
-          >← Back to Projects</button>
-          <h1 style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            {project.name}
-            {statusBadge(project.scan_status)}
-          </h1>
-          <p style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-            {project.path_with_namespace}
-            {project.default_branch && <span> — default branch: <code>{project.default_branch}</code></span>}
-          </p>
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {project.web_url && (
-            <a href={project.web_url} target="_blank" rel="noopener noreferrer"
-              className="btn-secondary" style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              ↗ Open in GitLab
-            </a>
-          )}
-          {isAdmin && (
-            <>
-              <button className="btn-primary" onClick={triggerScan} disabled={scanning}>
-                {scanning ? '⟳ Scanning...' : '🔍 Scan All Branches'}
+      <PageHeader
+        title={p.name}
+        back={back}
+        badge={<ScanStatus status={p.scan_status} />}
+        subtitle={
+          <>
+            {p.path_with_namespace}
+            {p.default_branch && <>, default branch <code>{p.default_branch}</code></>}
+            <br />Last scanned: {formatDateTime(p.last_scanned_at, 'never')}
+          </>
+        }
+        actions={
+          <>
+            {isAdmin && (fullScan ? (
+              <button type="button" className="btn-primary" onClick={cancelScans} disabled={busy.has('cancel')}>
+                Cancel scan
               </button>
-              <button className="btn-secondary" onClick={generateSummary} disabled={summarizing}>
-                {summarizing ? '⟳ Summarizing...' : '🤖 LLM Summary'}
+            ) : (
+              <button type="button" className="btn-primary" onClick={scan} disabled={busy.has('scan')}>
+                {busy.has('scan') ? 'Queuing...' : 'Scan all branches'}
               </button>
-            </>
-          )}
-          <button className="btn-secondary" onClick={loadProject}>↻ Refresh</button>
-        </div>
-      </div>
+            ))}
+            {isAdmin && (
+              <button type="button" className="btn-secondary" onClick={summarize} disabled={busy.has('summary')}>
+                {busy.has('summary') ? 'Writing...' : 'LLM summary'}
+              </button>
+            )}
+            {gitlabURL && (
+              <a className="btn-secondary" href={gitlabURL} target="_blank" rel="noopener noreferrer">Open in GitLab</a>
+            )}
+          </>
+        }
+      />
 
-      {/* Summary cards */}
-      <div className="stats-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', marginBottom: 24 }}>
-        <div className="stat-card" style={{ '--accent': '#60a5fa' } as React.CSSProperties}>
-          <div className="stat-icon">🌿</div>
-          <div className="stat-value">{branches.length}</div>
-          <div className="stat-label">Branches</div>
-        </div>
-        <div className="stat-card" style={{ '--accent': '#f87171' } as React.CSSProperties}>
-          <div className="stat-icon">🔍</div>
-          <div className="stat-value">{openFindings.length}</div>
-          <div className="stat-label">Open Findings</div>
-        </div>
-        <div className="stat-card" style={{ '--accent': '#fbbf24' } as React.CSSProperties}>
-          <div className="stat-icon">📦</div>
-          <div className="stat-value">{dTotal}</div>
-          <div className="stat-label">Dependencies</div>
-        </div>
-        <div className="stat-card" style={{ '--accent': '#34d399' } as React.CSSProperties}>
-          <div className="stat-icon">✅</div>
-          <div className="stat-value">{hTotal}</div>
-          <div className="stat-label">Scans Done</div>
-        </div>
-      </div>
+      {project.error && <LoadError message={project.error} onRetry={reload} />}
+      {p.description && <p className="description">{p.description}</p>}
 
-      {/* LLM Summary */}
-      {summary && (
-        <div style={{
-          background: 'linear-gradient(135deg, rgba(79,140,255,0.1), rgba(139,92,246,0.1))',
-          border: '1px solid rgba(79,140,255,0.25)', borderRadius: 12, padding: '16px 20px',
-          marginBottom: 20, position: 'relative'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-            <span style={{ fontSize: 18 }}>🤖</span>
-            <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--accent)' }}>LLM Supply-Chain Summary</span>
-            <button onClick={() => setSummary(null)}
-              style={{ marginLeft: 'auto', background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', fontSize: 16 }}
-            >✕</button>
+      {summary !== null && (
+        <section className="card">
+          <div className="card-head">
+            <h2>Supply-chain summary</h2>
+            <button type="button" className="btn-sm btn-edit" onClick={() => setSummary(null)}>Close</button>
           </div>
-          <div style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--text-primary)', whiteSpace: 'pre-wrap' }}>
-            {summary}
-          </div>
-        </div>
+          <div className="summary-text">{summary}</div>
+        </section>
       )}
 
-      {/* Tabs */}
-      <div style={{ display: 'flex', gap: 0, borderBottom: '1px solid var(--border)', marginBottom: 20 }}>
-        {(['findings', 'dependencies', 'branches', 'history'] as const).map(tab => (
-          <button
-            key={tab}
-            onClick={() => setActiveTab(tab)}
-            style={{
-              padding: '10px 20px', background: 'none', border: 'none',
-              borderBottom: activeTab === tab ? '2px solid var(--accent)' : '2px solid transparent',
-              color: activeTab === tab ? 'var(--accent)' : 'var(--text-secondary)',
-              fontWeight: activeTab === tab ? 600 : 400, cursor: 'pointer', fontSize: 14,
-              textTransform: 'capitalize',
-            }}
+      <Tabs
+        label="Project results"
+        active={tab}
+        onChange={(next) => filters.set('tab', next)}
+        tabs={[
+          { id: 'findings', label: 'Findings', count: p.open_findings },
+          { id: 'dependencies', label: 'Dependencies', count: dependencyTotal.data?.total },
+          { id: 'sources', label: 'External sources', count: sourceTotal.data?.total },
+          { id: 'branches', label: 'Branches', count: branches.data?.length },
+          { id: 'history', label: 'Scan history' },
+        ]}
+      />
+
+      <div role="tabpanel">
+        {tab === 'findings' && (
+          <Results
+            list={findings}
+            count={findings.data?.items.length}
+            page={filters.page}
+            onPage={goToPage}
+            toolbar={
+              <>
+                <SearchBox label="Search title or file" value={filters.get('q')} onChange={(v) => filters.set('q', v)} />
+                <Select label="Severity" value={filters.get('severity')} options={severityOptions}
+                  onChange={(v) => filters.set('severity', v)} />
+                <Select label="Branch" value={filters.get('branch')} onChange={(v) => filters.set('branch', v)}
+                  options={[['', 'All branches'], ...(branches.data ?? []).map((b): [string, string] => [b.name, b.name])]} />
+              </>
+            }
+            empty={filtered ? nothingMatches : (
+              <EmptyState icon="lens" title="No findings">
+                <p>
+                  {p.last_scanned_at
+                    ? 'The last scan turned up nothing.'
+                    : isAdmin ? 'Choose Scan all branches to check this project.'
+                      : 'Findings appear here after an administrator scans this project.'}
+                </p>
+              </EmptyState>
+            )}
           >
-            {tab === 'findings' && `🔍 Findings (${fTotal})`}
-            {tab === 'dependencies' && `📦 Dependencies (${dTotal})`}
-            {tab === 'branches' && `🌿 Branches (${branches.length})`}
-            {tab === 'history' && `📋 Scan History`}
-          </button>
-        ))}
-      </div>
+            {findings.data && <FindingsTable findings={findings.data.items} />}
+          </Results>
+        )}
 
-      {/* Tab: Findings */}
-      {activeTab === 'findings' && (
-        <>
-          {loading && findings.length === 0 ? (
-            <div className="page-loading"><div className="spinner" /><p>Loading findings...</p></div>
-          ) : findings.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-icon">🔍</div>
-              <h3>No Findings Yet</h3>
-              <p>{isAdmin
-                ? <>Click <strong>Scan All Branches</strong> to scan this project for vulnerabilities.</>
-                : 'Findings appear here after an administrator scans this project.'}</p>
-            </div>
-          ) : (
-            <>
-              <div className="table-container">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Severity</th><th>Title</th><th>Branch</th>
-                      <th>Type</th><th>File</th><th>Status</th><th>Found</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {findings.map((f) => (
-                      <tr key={f.id}>
-                        <td>{severityBadge(f.severity)}</td>
-                        <td>
-                          <div className="cell-name">{f.title}</div>
-                          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                            {f.description?.substring(0, 100)}
-                          </div>
-                        </td>
-                        <td><code style={{ fontSize: 12, fontFamily: 'var(--mono)' }}>{f.branch || '—'}</code></td>
-                        <td><span>{typeIcons[f.type] || '🔍'} {f.type.replace(/_/g, ' ')}</span></td>
-                        <td style={{ maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          <code style={{ fontSize: 12, fontFamily: 'var(--mono)' }}>{f.file_path || '—'}</code>
-                          {f.line_number && <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>:{f.line_number}</span>}
-                        </td>
-                        <td>
-                          <span style={{
-                            background: f.status === 'open' ? 'rgba(248,113,113,0.15)' : 'rgba(52,211,153,0.15)',
-                            color: f.status === 'open' ? '#f87171' : '#34d399',
-                            padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 600, textTransform: 'uppercase'
-                          }}>{f.status}</span>
-                        </td>
-                        <td style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                          {new Date(f.created_at).toLocaleDateString()}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <Pagination
-                page={fPage}
-                totalPages={fTotalPages}
-                total={fTotal}
-                perPage={perPage}
-                onPageChange={setFPage}
-              />
-            </>
-          )}
-        </>
-      )}
+        {tab === 'dependencies' && (
+          <Results
+            list={dependencies}
+            count={dependencies.data?.dependencies.length}
+            page={filters.page}
+            onPage={goToPage}
+            toolbar={
+              <>
+                <SearchBox label="Search package or file" value={filters.get('q')} onChange={(v) => filters.set('q', v)} />
+                <Select label="Risk" value={filters.get('risk')} onChange={(v) => filters.set('risk', v)}
+                  options={[['', 'Any risk'], ...severityOptions.slice(1, 5)]} />
+                <Select label="Ecosystem" value={filters.get('ecosystem')} onChange={(v) => filters.set('ecosystem', v)}
+                  options={[['', 'All ecosystems'], ...ECOSYSTEMS]} />
+                <label className="check">
+                  <input type="checkbox" checked={filters.get('malicious') === 'true'}
+                    onChange={(e) => filters.set('malicious', e.target.checked ? 'true' : '')} />
+                  Known malicious only
+                </label>
+              </>
+            }
+            empty={dependencyTotal.data?.total ? nothingMatches : (
+              <EmptyState icon="crate" title="No flagged dependencies">
+                <p>Packages a scan considers risky are listed here.</p>
+              </EmptyState>
+            )}
+          >
+            {dependencies.data && <DependencyTable dependencies={dependencies.data.dependencies} />}
+          </Results>
+        )}
 
-      {/* Tab: Dependencies */}
-      {activeTab === 'dependencies' && (
-        <>
-          {loading && deps.length === 0 ? (
-            <div className="page-loading"><div className="spinner" /><p>Loading dependencies...</p></div>
-          ) : deps.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-icon">📦</div>
-              <h3>No Dependencies Found</h3>
-              <p>Run a scan to detect external dependencies and supply-chain risks in this project.</p>
-            </div>
-          ) : (
-            <>
-              <div className="table-container">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Risk</th><th>Package</th><th>Type</th><th>Version</th>
-                      <th>File</th><th>Reason</th><th>Found</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {deps.map((d) => (
-                      <tr key={d.id}>
-                        <td>
-                          <span style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-                            {riskBadge(d.risk_level)}
-                            {d.is_malicious && <span title="Known malicious package">☠️</span>}
-                          </span>
-                        </td>
-                        <td>
-                          <div className="cell-name" style={{ fontFamily: 'var(--mono)', fontSize: 13 }}>{d.dependency_name}</div>
-                          {d.known_malicious_match && d.is_malicious && (
-                            <div style={{ fontSize: 11, color: '#f87171', marginTop: 2 }}>Matched: {d.known_malicious_match}</div>
-                          )}
-                        </td>
-                        <td><span>{ecosystemIcons[d.dependency_type] || '📦'} {d.dependency_type}</span></td>
-                        <td><code style={{ fontSize: 12, fontFamily: 'var(--mono)' }}>{d.version_specified || '—'}</code></td>
-                        <td style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          <code style={{ fontSize: 12, fontFamily: 'var(--mono)' }}>{d.file_path}</code>
-                          {d.line_number > 0 && <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>:{d.line_number}</span>}
-                        </td>
-                        <td style={{ maxWidth: 250, fontSize: 12, color: 'var(--text-secondary)' }}>{d.risk_reason}</td>
-                        <td style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                          {new Date(d.created_at).toLocaleDateString()}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <Pagination
-                page={dPage}
-                totalPages={dTotalPages}
-                total={dTotal}
-                perPage={perPage}
-                onPageChange={setDPage}
-              />
-            </>
-          )}
-        </>
-      )}
+        {tab === 'sources' && (
+          <Results
+            list={sources}
+            count={sources.data?.items.length}
+            page={filters.page}
+            onPage={goToPage}
+            toolbar={isAdmin && (
+              <button type="button" className="btn-secondary" onClick={checkSources}
+                disabled={checkingSources || busy.has('sources')}>
+                {checkingSources ? 'Checking...' : 'Check external sources'}
+              </button>
+            )}
+            empty={
+              <EmptyState icon="signpost" title="No external sources">
+                <p>
+                  Places outside your trusted hosts that this project takes code, packages or images from
+                  are listed here{isAdmin ? ' after a check' : ''}.
+                </p>
+              </EmptyState>
+            }
+          >
+            {sources.data && <SourcesTable sources={sources.data.items} />}
+          </Results>
+        )}
 
-      {/* Tab: Branches */}
-      {activeTab === 'branches' && (
-        <>
-          {branches.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-icon">🌿</div>
-              <h3>No Branches Found</h3>
-              <p>No branches could be loaded from GitLab for this project.</p>
-            </div>
+        {tab === 'branches' && (
+          !branches.data ? (
+            branches.error
+              ? <LoadError message={branches.error} onRetry={branches.reload} />
+              : <Loading>Asking GitLab for branches...</Loading>
+          ) : branches.data.length === 0 ? (
+            <EmptyState icon="signpost" title="No branches"><p>GitLab lists no branch for this project.</p></EmptyState>
           ) : (
             <div className="table-container">
-              <table className="data-table">
+              <table className="data-table stack">
                 <thead>
-                  <tr>
-                    <th>Branch</th><th>Default</th><th>Scan Status</th>
-                    <th>Last Scanned</th><th>Findings</th>
-                  </tr>
+                  <tr><th className="col-wide">Branch</th><th>Status</th><th>Last scanned</th><th>Open findings</th></tr>
                 </thead>
                 <tbody>
-                  {branches.map((b) => {
-                    const bFindings = branchFindings(b.name);
-                    const openCount = bFindings.filter(f => f.status === 'open').length;
-                    return (
-                      <tr key={b.name}>
-                        <td><code style={{ fontSize: 13, fontFamily: 'var(--mono)' }}>{b.name}</code></td>
-                        <td>{b.default ? <span style={{ color: '#34d399' }}>★ Default</span> : '—'}</td>
-                        <td>{statusBadge(b.scan_status)}</td>
-                        <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                          {b.last_scanned_at ? new Date(b.last_scanned_at).toLocaleString() : 'Never'}
-                        </td>
-                        <td>
-                          <span style={{
-                            background: openCount > 0 ? 'rgba(248,113,113,0.15)' : 'rgba(52,211,153,0.15)',
-                            color: openCount > 0 ? '#f87171' : '#34d399',
-                            padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 600
-                          }}>
-                            {openCount} open / {bFindings.length} total
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {branches.data.map((b) => (
+                    <tr key={b.name}>
+                      <td data-label="Branch" className="col-wide">
+                        <code className="package">{b.name}</code>
+                        {b.default && <span className="stamp">Default</span>}
+                      </td>
+                      <td data-label="Status"><ScanStatus status={b.scan_status} /></td>
+                      <td data-label="Last scanned" className="date">{formatDateTime(b.last_scanned_at)}</td>
+                      <td data-label="Open findings">
+                        {b.open_findings > 0 ? (
+                          <Link className="count" to={`/projects/${id}?branch=${encodeURIComponent(b.name)}`}>
+                            {b.open_findings}
+                          </Link>
+                        ) : <span className="count">0</span>}
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
-          )}
-        </>
-      )}
+          )
+        )}
 
-      {/* Tab: Scan History */}
-      {activeTab === 'history' && (
-        <>
-          {loading && scanJobs.length === 0 ? (
-            <div className="page-loading"><div className="spinner" /><p>Loading scan history...</p></div>
-          ) : scanJobs.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-icon">📋</div>
-              <h3>No Scan History</h3>
-              <p>Run a scan to see history here.</p>
-            </div>
-          ) : (
-            <>
-              <div className="table-container">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>ID</th><th>Branch</th><th>Status</th>
-                      <th>Started</th><th>Completed</th><th>Error</th><th>Actions</th>
+        {tab === 'history' && (
+          <Results
+            list={history}
+            count={history.data?.items.length}
+            page={filters.page}
+            onPage={goToPage}
+            empty={<EmptyState icon="star" title="No scans yet"><p>Every scan of this project is recorded here.</p></EmptyState>}
+          >
+            <div className="table-container">
+              <table className="data-table stack">
+                <thead>
+                  <tr>
+                    <th>Scan</th><th>What</th><th>Status</th><th>Queued</th><th>Finished</th>
+                    <th className="col-wide">Message</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.data?.items.map((j) => (
+                    <tr key={j.id}>
+                      <td data-label="Scan" className="date">#{j.id}</td>
+                      <td data-label="What">
+                        {j.scan_type === 'external_source' ? 'External source check' : 'Full scan'}
+                        <div className="cell-note">{j.branch ? `branch ${j.branch}` : 'default branch'}</div>
+                      </td>
+                      <td data-label="Status"><ScanStatus status={j.status} /></td>
+                      <td data-label="Queued" className="date">{formatDateTime(j.created_at)}</td>
+                      <td data-label="Finished" className="date">{formatDateTime(j.completed_at, '—')}</td>
+                      <td data-label="Message" className="col-wide">
+                        {j.error_message && <div className="error-text">{j.error_message}</div>}
+                        {isAdmin && isActive(j.status) && (
+                          <button type="button" className="btn-sm btn-delete" onClick={() => cancelJob(j)}
+                            disabled={busy.has(`job-${j.id}`)}>
+                            Cancel
+                          </button>
+                        )}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {scanJobs.map((j) => (
-                      <tr key={j.id}>
-                        <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>#{j.id}</td>
-                        <td><code style={{ fontSize: 12, fontFamily: 'var(--mono)' }}>{j.branch || '—'}</code></td>
-                        <td>{statusBadge(j.status)}</td>
-                        <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                          {j.started_at ? new Date(j.started_at).toLocaleString() : '—'}
-                        </td>
-                        <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                          {j.completed_at ? new Date(j.completed_at).toLocaleString() : '—'}
-                        </td>
-                        <td title={j.error_message} style={{ fontSize: 12, color: '#f87171', maxWidth: 250, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {j.error_message || '—'}
-                        </td>
-                        <td>
-                          {isAdmin && (j.status === 'pending' || j.status === 'scanning') && (
-                            <button
-                              className="btn-sm"
-                              onClick={() => cancelScanJob(j.id)}
-                              disabled={cancellingJobs.has(j.id)}
-                              style={{
-                                background: 'rgba(160,120,200,0.15)', color: '#a078c8',
-                                border: '1px solid rgba(160,120,200,0.3)'
-                              }}
-                            >
-                              {cancellingJobs.has(j.id) ? '...' : 'Cancel'}
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <Pagination
-                page={hPage}
-                totalPages={hTotalPages}
-                total={hTotal}
-                perPage={perPage}
-                onPageChange={setHPage}
-              />
-            </>
-          )}
-        </>
-      )}
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Results>
+        )}
+      </div>
     </div>
+  );
+}
+
+// One paged result list: toolbar, then loading, error, nothing or the table.
+function Results({ list, count, page, onPage, toolbar, empty, children }: {
+  list: { data: { total: number; total_pages: number } | null; error: string | null; reload: () => void };
+  count: number | undefined;
+  page: number;
+  onPage: (page: number) => void;
+  toolbar?: ReactNode;
+  empty: ReactNode;
+  children: ReactNode;
+}) {
+  const data = list.data;
+  return (
+    <>
+      {toolbar && <div className="toolbar">{toolbar}</div>}
+      {list.error && <LoadError message={list.error} onRetry={list.reload} />}
+      {!data ? (
+        !list.error && <Loading>Loading...</Loading>
+      ) : data.total === 0 ? (
+        empty
+      ) : count === 0 ? (
+        <div className="empty-state">
+          <p>There is nothing on this page.</p>
+          <button type="button" className="btn-secondary" onClick={() => onPage(1)}>Go to the first page</button>
+        </div>
+      ) : (
+        children
+      )}
+      {data && (
+        <Pagination page={page} totalPages={data.total_pages} total={data.total} perPage={perPage} onPageChange={onPage} />
+      )}
+    </>
   );
 }

@@ -255,7 +255,7 @@ func TestLongNames(t *testing.T) {
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	found := deps.ScanFile(1, 1, "requirements.txt", []byte("x-utils"+long+"==1.0\n"))
+	found := deps.ScanFile(1, 1, "requirements.txt", []byte("backdoor"+long+"==1.0\n"))
 	runtime.ReadMemStats(&after)
 	if used := after.TotalAlloc - before.TotalAlloc; used > 64<<20 {
 		t.Errorf("a 1 MB name took %d MB to analyse", used>>20)

@@ -34,6 +34,7 @@
 | **🔗 GitLab Entegrasyonu** | Group/proje keşfi, repository listeleme, branch yönetimi |
 | **🛡️ Güvenlik Taraması** | Bağımlılık analizi, secret taraması, kod incelemesi |
 | **🤖 LLM Analizi** | OpenAI uyumlu API ile AI destekli kod review (isteğe bağlı) |
+| **🧭 Harici Kaynaklar** | Güvenilen host listesi dışından gelen kod, paket ve imajları listeler, CSV olarak dışa aktarır |
 | **📊 Dashboard** | Vahşi Batı temalı React arayüz, gerçek zamanlı istatistikler |
 | **🔐 Kimlik Doğrulama** | JWT tabanlı auth (access + refresh token), bcrypt şifreleme |
 | **👥 RBAC** | Admin ve kullanıcı rolleri |
@@ -113,6 +114,8 @@ docker compose up -d --build
 - Mevcut PostgreSQL verisi eski şifresini korur. Değiştirmek isterseniz önce veritabanında değiştirin (`ALTER USER secman PASSWORD '...'`), sonra `.env` dosyasında.
 - Admin hâlâ `admin123` kullanıyorsa API her açılışta uyarır. Şifreyi **Profile** ekranından değiştirin.
 - `/api/v1/auth/register` kaldırıldı, kullanıcıları admin oluşturur.
+- Arayüz yeni endpoint'ler kullanır. Güncellerken frontend'i yeniden derleyin **ve** API imajını yenileyin (`docker compose up -d --build`).
+- `/api/v1/external-source/*` artık giriş ister. Host ekleme, silme ve tarama yalnızca admin içindir.
 - API istemcileri: refresh token artık yanıt gövdesinde dönmez, `secman_refresh` cookie'si olarak gelir. `refresh` ve `logout` istekleri `X-Requested-With` header'ı ister.
 - API container'ı root olmayan bir kullanıcıyla (UID 10001) çalışır. `secman-data` volume'unda root'a ait eski dosyalar varsa sahipliğini değiştirin.
 
@@ -138,16 +141,16 @@ secman/
 │   │   └── postgres.go / sqlite.go
 │   ├── models/              # Veri modelleri (User, Project, Finding...)
 │   └── scanner/             # Tarama motoru
-│       ├── dependencies/    #   Bağımlılık analizi
-│       ├── secrets/         #   Secret taraması
-│       └── llm/             #   LLM kod incelemesi
-├── pkg/                     # Paylaşılan Go paketleri
+│       ├── dependency.go    #   Bağımlılık analizi
+│       ├── secret.go        #   Secret taraması
+│       └── external_source*.go  # Harici kaynak tespiti
 ├── web/                     # React frontend (Vite + TypeScript)
 │   ├── src/
 │   │   ├── components/      # Paylaşılan bileşenler (Layout, Toast, ...)
 │   │   ├── contexts/        # React context'leri (AuthContext)
 │   │   ├── pages/           # Sayfa bileşenleri (Dashboard, Projects, ...)
 │   │   ├── api/             # API istemcisi (axios wrapper)
+│   │   ├── lib/             # Ortak tipler, biçimlendirme ve hook'lar
 │   │   └── App.tsx          # Router + uygulama girişi
 │   ├── public/
 │   │   └── western/         # Vahşi Batı temalı görseller
@@ -202,6 +205,24 @@ Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerek
 | `GET` | `/api/v1/scan-jobs` | ✅ | Tarama geçmişi |
 | `GET` | `/api/v1/scan-jobs/:id` | ✅ | Tarama detayı |
 
+Listeler `page` ve `per_page` (en fazla 100) ile sayfalanır. Bulgular en ciddisi önce sıralanır. Filtreler:
+
+- Bulgular: `project_id`, `severity`, `status`, `type`, `branch`, `q` (metin araması)
+- Bağımlılıklar: `project_id`, `risk_level`, `dependency_type`, `malicious_only=true`, `q`
+- Tarama geçmişi: `project_id`, `status`
+
+### Harici Kaynaklar
+
+| Metot | Endpoint | Auth | Açıklama |
+|--------|----------|------|----------|
+| `GET` | `/api/v1/external-source/findings` | ✅ | Harici kaynaklar (`project_id`, `risk_level`, `source_type`, `q`) |
+| `GET` | `/api/v1/external-source/projects/:id/findings` | ✅ | Bir projenin harici kaynakları |
+| `GET` | `/api/v1/external-source/export` | ✅ | Aynı filtrelerle CSV |
+| `GET` | `/api/v1/external-source/allowlist` | ✅ | Güvenilen host'lar |
+| `POST` | `/api/v1/external-source/allowlist` | Admin | Güvenilen host ekle |
+| `DELETE` | `/api/v1/external-source/allowlist/:id` | Admin | Güvenilen host'u kaldır |
+| `POST` | `/api/v1/external-source/projects/:id/scan` | Admin | Yalnızca harici kaynak kontrolü |
+
 ### Tarama İşlemleri
 
 | Metot | Endpoint | Auth | Açıklama |
@@ -209,6 +230,7 @@ Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerek
 | `POST` | `/api/v1/projects/sync` | Admin | GitLab'dan projeleri al |
 | `POST` | `/api/v1/projects/scan-all` | Admin | Tüm projeleri tara |
 | `POST` | `/api/v1/projects/:id/scan` | Admin | Projeyi tara |
+| `POST` | `/api/v1/projects/:id/cancel` | Admin | Projenin bekleyen ve süren taramalarını iptal et |
 | `POST` | `/api/v1/projects/:id/llm-summary` | Admin | LLM özeti üret |
 | `POST` | `/api/v1/scan-jobs/:id/cancel` | Admin | Taramayı iptal et |
 | `POST` | `/api/v1/scan-jobs/cancel-all` | Admin | Tüm taramaları iptal et |
@@ -334,7 +356,10 @@ Tüm arayüz, login sayfasındaki pixel art Wild West temasını kullanır.
 - Hard shadow (blur yok, pixel gölge) — `box-shadow: 4px 4px 0 #1a0f08`
 - 3px kalın border — `border: 3px solid #3a2212`
 - Butonlar tıklanınca 3px aşağı kayar
-- Tablolarda ahşap koyu başlık, kesik çizgi border
+- Tablolarda ahşap koyu başlık, kesik çizgi border. Telefonda her satır bir karta dönüşür
+- Önem derecesi ve tarama durumu "damga" etiketleriyle gösterilir
+- Dashboard'daki **Most Wanted** panosu en ciddi açık bulguları listeler
+- İkonlar `PixelIcon` bileşenindeki pixel art SVG'lerdir
 
 **Görseller:** `web/public/western/` klasöründe
 - `background.jpg` — Login sayfası çöl arka planı

@@ -14,6 +14,7 @@ type ScanJob struct {
 	ID        int64
 	ProjectID int64
 	Branch    string
+	ScanType  string
 	Status    models.ScanStatus
 	CreatedAt time.Time
 }
@@ -68,7 +69,7 @@ func (w *Worker) failInterruptedJobs() {
 	now := time.Now()
 	_, err := w.db.Exec(w.db.Rebind(
 		`UPDATE repositories SET scan_status = 'failed', updated_at = ?
-		 WHERE project_id IN (SELECT project_id FROM scan_jobs WHERE status = 'scanning')`), now)
+		 WHERE project_id IN (SELECT project_id FROM scan_jobs WHERE status = 'scanning' AND scan_type = 'standard')`), now)
 	if err != nil {
 		log.Printf("[Worker] Error resetting interrupted repositories: %v", err)
 	}
@@ -110,7 +111,7 @@ func (w *Worker) processPendingJobs() {
 // fetchPendingJobs retrieves pending scan jobs from the database.
 func (w *Worker) fetchPendingJobs() ([]ScanJob, error) {
 	rows, err := w.db.Query(
-		`SELECT id, project_id, status, created_at, COALESCE(branch, '')
+		`SELECT id, project_id, status, created_at, COALESCE(branch, ''), scan_type
 		 FROM scan_jobs
 		 WHERE status = 'pending'
 		 ORDER BY created_at ASC
@@ -123,7 +124,7 @@ func (w *Worker) fetchPendingJobs() ([]ScanJob, error) {
 	var jobs []ScanJob
 	for rows.Next() {
 		var job ScanJob
-		if err := rows.Scan(&job.ID, &job.ProjectID, &job.Status, &job.CreatedAt, &job.Branch); err != nil {
+		if err := rows.Scan(&job.ID, &job.ProjectID, &job.Status, &job.CreatedAt, &job.Branch, &job.ScanType); err != nil {
 			log.Printf("[Worker] Error scanning job row: %v", err)
 			continue
 		}
@@ -132,13 +133,24 @@ func (w *Worker) fetchPendingJobs() ([]ScanJob, error) {
 	return jobs, rows.Err()
 }
 
+// finish records a job's outcome. An external source scan says nothing about
+// the project's security scan, so only the job is updated for it.
+func (w *Worker) finish(job ScanJob, status, message string) {
+	if job.ScanType == models.ScanTypeExternalSource {
+		now := time.Now()
+		w.scanner.updateJobStatus(job.ID, status, &now, message)
+		return
+	}
+	w.scanner.finish(job.ProjectID, job.ID, status, message)
+}
+
 // processJob processes a single scan job. A panic fails that job only; without
 // this it would stop the whole server.
 func (w *Worker) processJob(job ScanJob) {
 	defer func() {
 		if p := recover(); p != nil {
 			log.Printf("[Worker] Scan job %d crashed: %v\n%s", job.ID, p, debug.Stack())
-			w.scanner.finish(job.ProjectID, job.ID, "failed", "Internal error while scanning, see the server log")
+			w.finish(job, "failed", "Internal error while scanning, see the server log")
 		}
 	}()
 
@@ -151,7 +163,7 @@ func (w *Worker) processJob(job ScanJob) {
 		 WHERE p.id = ?`), job.ProjectID).Scan(&gitlabID, &defaultBranch)
 	if err != nil {
 		log.Printf("[Worker] Error fetching project %d: %v", job.ProjectID, err)
-		w.scanner.finish(job.ProjectID, job.ID, "failed", "Project not found")
+		w.finish(job, "failed", "Project not found")
 		return
 	}
 
@@ -163,6 +175,11 @@ func (w *Worker) processJob(job ScanJob) {
 		if err != nil {
 			log.Printf("[Worker] Error recording branch of job %d: %v", job.ID, err)
 		}
+	}
+
+	if job.ScanType == models.ScanTypeExternalSource {
+		w.scanner.ScanExternalSources(job.ProjectID, job.ID, gitlabID, branch)
+		return
 	}
 
 	// Ensure repository record exists
@@ -177,7 +194,7 @@ func (w *Worker) processJob(job ScanJob) {
 			// Fall through and let ScanProject handle the error
 		} else if len(tree) == 0 {
 			log.Printf("[Worker] Skipping scan for project %d (branch: %s) — no files found", job.ProjectID, branch)
-			w.scanner.finish(job.ProjectID, job.ID, "skipped", "No source files found in this repository branch")
+			w.finish(job, "skipped", "No source files found in this repository branch")
 			return
 		}
 	}

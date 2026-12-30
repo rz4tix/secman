@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import api from '../api/client';
 import { useToast } from '../components/Toast';
+import { PageHeader } from '../components/ui';
+import { errorMessage, formatDate } from '../lib/format';
 
 export default function Profile() {
   const { user, setUser } = useAuth();
@@ -15,7 +17,8 @@ export default function Profile() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
 
-  const handleUpdateProfile = async () => {
+  const handleUpdateProfile = async (event: FormEvent) => {
+    event.preventDefault();
     if (!username.trim()) {
       addToast('Username cannot be empty', 'error');
       return;
@@ -25,16 +28,17 @@ export default function Profile() {
       const { data } = await api.put('/auth/profile', { username });
       if (data.data) {
         setUser(data.data);
-        addToast('Profile updated', 'success');
+        addToast('Username saved', 'success');
       }
-    } catch (err: any) {
-      addToast(err?.response?.data?.error || 'Failed to update profile', 'error');
+    } catch (err) {
+      addToast(errorMessage(err, 'Failed to update profile'), 'error');
     } finally {
       setUpdating(false);
     }
   };
 
-  const handleChangePassword = async () => {
+  const handleChangePassword = async (event: FormEvent) => {
+    event.preventDefault();
     if (!oldPassword || !newPassword) {
       addToast('Fill in all password fields', 'error');
       return;
@@ -50,12 +54,12 @@ export default function Profile() {
     setChangingPassword(true);
     try {
       await api.put('/auth/change-password', { old_password: oldPassword, new_password: newPassword });
-      addToast('Password changed successfully', 'success');
+      addToast('Password changed', 'success');
       setOldPassword('');
       setNewPassword('');
       setConfirmPassword('');
-    } catch (err: any) {
-      addToast(err?.response?.data?.error || 'Failed to change password', 'error');
+    } catch (err) {
+      addToast(errorMessage(err, 'Failed to change password'), 'error');
     } finally {
       setChangingPassword(false);
     }
@@ -63,67 +67,56 @@ export default function Profile() {
 
   return (
     <div className="page">
-      <div className="page-header">
-        <div>
-          <h1>Profile</h1>
-          <p>Manage your account settings</p>
-        </div>
-      </div>
+      <PageHeader title="Profile" subtitle="Your account" />
 
       <div className="card">
-        <h3>Account Info</h3>
-        <div className="info-cards" style={{ marginTop: 12 }}>
-          <div className="info-card">
-            <h3>Username</h3>
-            <p style={{ fontSize: 15 }}>{user?.username}</p>
+        <h2>{user?.username}</h2>
+        <dl className="facts">
+          <div>
+            <dt>Role</dt>
+            <dd><span className={`role-badge role-${user?.role}`}>{user?.role}</span></dd>
           </div>
-          <div className="info-card">
-            <h3>Role</h3>
-            <p><span className={`badge ${user?.role === 'admin' ? 'badge-on' : 'badge-off'}`}>{user?.role}</span></p>
+          <div>
+            <dt>Member since</dt>
+            <dd>{formatDate(user?.created_at)}</dd>
           </div>
-          <div className="info-card">
-            <h3>Member Since</h3>
-            <p style={{ fontSize: 13 }}>{user?.created_at ? new Date(user.created_at).toLocaleDateString() : '—'}</p>
-          </div>
-        </div>
+        </dl>
       </div>
 
-      <div className="card">
-        <h3>Update Username</h3>
-        <div className="modal-form" style={{ marginTop: 12 }}>
+      <div className="form-grid">
+        <form className="card" onSubmit={handleUpdateProfile} noValidate>
+          <h2>Change username</h2>
           <div className="field">
-            <label>Username</label>
-            <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Enter new username" />
+            <label htmlFor="profile-username">Username</label>
+            <input id="profile-username" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />
           </div>
-          <div className="modal-actions" style={{ marginTop: 0 }}>
-            <button className="btn-primary" onClick={handleUpdateProfile} disabled={updating}>
-              {updating ? 'Saving...' : 'Save'}
-            </button>
-          </div>
-        </div>
-      </div>
+          <button type="submit" className="btn-primary" disabled={updating}>
+            {updating ? 'Saving...' : 'Save username'}
+          </button>
+        </form>
 
-      <div className="card">
-        <h3>Change Password</h3>
-        <div className="modal-form" style={{ marginTop: 12 }}>
+        <form className="card" onSubmit={handleChangePassword} noValidate>
+          <h2>Change password</h2>
           <div className="field">
-            <label>Current Password</label>
-            <input type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} placeholder="Current password" />
-          </div>
-          <div className="field">
-            <label>New Password</label>
-            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 8 chars)" />
+            <label htmlFor="current-password">Current password</label>
+            <input id="current-password" type="password" autoComplete="current-password"
+              value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
           </div>
           <div className="field">
-            <label>Confirm New Password</label>
-            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Confirm new password" />
+            <label htmlFor="next-password">New password</label>
+            <input id="next-password" type="password" autoComplete="new-password"
+              value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            <span className="field-help">At least 8 characters.</span>
           </div>
-          <div className="modal-actions" style={{ marginTop: 0 }}>
-            <button className="btn-primary" onClick={handleChangePassword} disabled={changingPassword}>
-              {changingPassword ? 'Changing...' : 'Change Password'}
-            </button>
+          <div className="field">
+            <label htmlFor="confirm-password">Repeat the new password</label>
+            <input id="confirm-password" type="password" autoComplete="new-password"
+              value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
           </div>
-        </div>
+          <button type="submit" className="btn-primary" disabled={changingPassword}>
+            {changingPassword ? 'Changing...' : 'Change password'}
+          </button>
+        </form>
       </div>
     </div>
   );

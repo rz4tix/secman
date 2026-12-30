@@ -344,7 +344,11 @@ func (s *Scanner) ScanProject(projectID int64, jobID int64, gitlabProjectID int,
 // finish records the outcome on both the job and the project.
 func (s *Scanner) finish(projectID, jobID int64, status, message string) {
 	now := time.Now()
-	s.updateRepoStatus(projectID, status, &now)
+	scanned := &now
+	if status == "cancelled" {
+		scanned = nil // the time of the last real scan stands
+	}
+	s.updateRepoStatus(projectID, status, scanned)
 	s.updateJobStatus(jobID, status, &now, message)
 }
 
@@ -358,10 +362,11 @@ func (s *Scanner) isJobCancelled(jobID int64) bool {
 	return status == "cancelled"
 }
 
-// updateJobStatus updates the status of a scan job.
+// updateJobStatus updates the status of a scan job. A cancelled job stays
+// cancelled, even if the scan of it was already under way.
 func (s *Scanner) updateJobStatus(jobID int64, status string, completedAt *time.Time, errMsg string) {
 	_, err := s.db.Exec(
-		s.db.Rebind("UPDATE scan_jobs SET status = ?, completed_at = ?, error_message = ? WHERE id = ?"),
+		s.db.Rebind("UPDATE scan_jobs SET status = ?, completed_at = ?, error_message = ? WHERE id = ? AND status <> 'cancelled'"),
 		status, completedAt, errMsg, jobID)
 	if err != nil {
 		log.Printf("[Scanner] Error updating job %d: %v", jobID, err)
@@ -371,7 +376,7 @@ func (s *Scanner) updateJobStatus(jobID int64, status string, completedAt *time.
 // updateRepoStatus updates the scan status of a repository record.
 func (s *Scanner) updateRepoStatus(projectID int64, status string, lastScannedAt *time.Time) {
 	_, err := s.db.Exec(
-		s.db.Rebind("UPDATE repositories SET scan_status = ?, last_scanned_at = ?, updated_at = CURRENT_TIMESTAMP WHERE project_id = ?"),
+		s.db.Rebind("UPDATE repositories SET scan_status = ?, last_scanned_at = COALESCE(?, last_scanned_at), updated_at = CURRENT_TIMESTAMP WHERE project_id = ?"),
 		status, lastScannedAt, projectID)
 	if err != nil {
 		log.Printf("[Scanner] Error updating repo status for project %d: %v", projectID, err)

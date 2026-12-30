@@ -6,17 +6,6 @@ interface PaginationProps {
   onPageChange: (page: number) => void;
 }
 
-// Western color palette matching CSS design tokens
-const C = {
-  parchmentLight: '#f5ecda',
-  parchmentDark: '#d4be8c',
-  darkWood: '#4a2c17',
-  woodMid: '#6b3f21',
-  ink: '#2b1d0e',
-  inkMuted: '#7a6a55',
-  gold: '#c9a34a',
-};
-
 export default function Pagination({ page, totalPages, total, perPage, onPageChange }: PaginationProps) {
   if (totalPages <= 1) return null;
 
@@ -38,63 +27,22 @@ export default function Pagination({ page, totalPages, total, perPage, onPageCha
     pages.push(totalPages);
   }
 
-  const container: React.CSSProperties = {
-    display: 'flex',
-    flexWrap: 'wrap' as const,
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: '8px',
-    padding: '16px 0',
-    marginTop: 8,
-    borderTop: '2px dashed ' + C.parchmentDark,
-    fontFamily: "'IM Fell English', 'Georgia', serif",
-  };
-
-  const info: React.CSSProperties = {
-    fontSize: 13,
-    color: C.inkMuted,
-    fontStyle: 'italic',
-    whiteSpace: 'nowrap' as const,
-  };
-
-  const btn = (active: boolean, disabled: boolean): React.CSSProperties => ({
-    fontFamily: "'IM Fell English', 'Georgia', serif",
-    textTransform: 'uppercase',
-    letterSpacing: '0.5px',
-    fontWeight: 700,
-    background: active ? C.darkWood : C.parchmentLight,
-    border: '1px solid ' + (active ? C.darkWood : C.parchmentDark),
-    borderBottom: active ? '2px solid ' + C.ink : '2px solid ' + C.woodMid,
-    color: active ? C.gold : C.ink,
-    padding: '6px 10px',
-    fontSize: 12,
-    cursor: disabled ? 'not-allowed' : 'pointer',
-    transition: 'all 0.12s',
-    opacity: disabled ? 0.4 : 1,
-    minWidth: 32,
-    textAlign: 'center' as const,
-  });
-
   return (
-    <div style={container}>
-      <div style={info}>{startItem}–{endItem} of {total}</div>
-      <div style={{ display: 'flex', gap: 3, alignItems: 'center', flexWrap: 'wrap' as const, justifyContent: 'center' }}>
-        <button onClick={() => onPageChange(page - 1)} disabled={page <= 1} style={btn(false, page <= 1)}>
-          ‹ Prev
-        </button>
+    <nav className="pagination" aria-label="Pages">
+      <span className="pagination-info">{startItem}–{endItem} of {total}</span>
+      <div className="pagination-pages">
+        <button type="button" onClick={() => onPageChange(page - 1)} disabled={page <= 1}>‹ Prev</button>
         {pages.map((p, i) =>
           p === '...' ? (
-            <span key={`e${i}`} style={{ padding: '4px 2px', color: C.inkMuted, fontSize: 12 }}>…</span>
+            <span key={`gap-${i}`}>…</span>
           ) : (
-            <button key={p} onClick={() => onPageChange(p)} style={btn(p === page, false)}>
+            <button key={p} type="button" aria-current={p === page ? 'page' : undefined} onClick={() => onPageChange(p)}>
               {p}
             </button>
           )
         )}
-        <button onClick={() => onPageChange(page + 1)} disabled={page >= totalPages} style={btn(false, page >= totalPages)}>
-          Next ›
-        </button>
+        <button type="button" onClick={() => onPageChange(page + 1)} disabled={page >= totalPages}>Next ›</button>
       </div>
-    </div>
+    </nav>
   );
 }

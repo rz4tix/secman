@@ -33,7 +33,13 @@ var (
 	ErrNotConfigured = errors.New("no GitLab connection configured — add one via Settings → GitLab Connections")
 	// ErrTooLarge means a response exceeded its size limit.
 	ErrTooLarge = errors.New("response is larger than the allowed size")
+	// ErrNotFound means GitLab has nothing at the requested address.
+	ErrNotFound = errors.New("not found in GitLab")
 )
+
+// MaxRetries is the most often a failed request can be set to be repeated. The
+// wait doubles each time.
+const MaxRetries = 10
 
 var allowLoopback atomic.Bool
 
@@ -92,9 +98,10 @@ func NewClient(baseURL, token string, verifyTLS bool, pageSize, maxRetries int) 
 	if pageSize <= 0 {
 		pageSize = 100
 	}
-	if maxRetries <= 0 {
+	if maxRetries < 0 {
 		maxRetries = 3
 	}
+	maxRetries = min(maxRetries, MaxRetries)
 	transport := &http.Transport{
 		DialContext:         netguard.DialContext(allowLoopback.Load()),
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: !verifyTLS},
@@ -406,6 +413,10 @@ func (c *Client) request(endpoint string, params url.Values, limit int64) ([]byt
 			resp.Body.Close()
 			lastErr = fmt.Errorf("server error: HTTP %d", resp.StatusCode)
 			continue
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			resp.Body.Close()
+			return nil, nil, fmt.Errorf("GitLab API error: HTTP 404: %w", ErrNotFound)
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()

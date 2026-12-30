@@ -1,7 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, type FormEvent } from 'react';
 import api from '../api/client';
 import { useToast } from '../components/Toast';
-import { useAuth } from '../contexts/AuthContext';
+import Modal from '../components/Modal';
+import { EmptyState, LoadError, Loading, PageHeader } from '../components/ui';
+import { errorMessage } from '../lib/format';
+import { useApi } from '../lib/hooks';
 
 interface Connection {
   id: number;
@@ -10,220 +13,232 @@ interface Connection {
   verify_tls: boolean;
   page_size: number;
   max_retries: number;
-  created_at: string;
-  updated_at: string;
 }
 
-const emptyForm = { name: '', url: '', token: '', verify_tls: true, page_size: 100, max_retries: 3 };
-
 export default function GitLabConnections() {
-  const [connections, setConnections] = useState<Connection[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [showModal, setShowModal] = useState(false);
-  const [editing, setEditing] = useState<Connection | null>(null);
-  const [form, setForm] = useState(emptyForm);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [testUrl, setTestUrl] = useState('');
-  const [testToken, setTestToken] = useState('');
-  const [testVerifyTls, setTestVerifyTls] = useState(true);
-  const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
-  const { user } = useAuth();
+  const list = useApi<Connection[]>('/gitlab-connections');
+  // The connection being edited, 'new' for a new one, or no dialog.
+  const [editing, setEditing] = useState<Connection | 'new' | null>(null);
   const { addToast } = useToast();
-  const isAdmin = user?.role === 'admin';
 
-  const load = () => {
-    setLoading(true);
-    api.get('/gitlab-connections')
-      .then(({ data }) => setConnections(data.data || []))
-      .catch(() => addToast('Failed to load connections', 'error'))
-      .finally(() => setLoading(false));
-  };
+  const connections = list.data ?? [];
+  // The server reads from one connection: the first one that was added.
+  const inUse = connections.length ? Math.min(...connections.map((c) => c.id)) : null;
 
-  useEffect(() => { load(); }, []);
-
-  const openCreate = () => {
-    setEditing(null);
-    setForm(emptyForm);
-    setShowModal(true);
-  };
-
-  const openEdit = (c: Connection) => {
-    setEditing(c);
-    setForm({ ...emptyForm, name: c.name, url: c.url, verify_tls: c.verify_tls, page_size: c.page_size, max_retries: c.max_retries });
-    setShowModal(true);
-  };
-
-  const handleSave = async () => {
-    if (!form.name || !form.url || (!editing && !form.token)) {
-      addToast('Name, URL, and token are required', 'error');
-      return;
-    }
-    setSaving(true);
+  const remove = async (c: Connection) => {
+    if (!confirm(`Delete the connection "${c.name}"?`)) return;
     try {
-      if (editing) {
-        await api.put(`/gitlab-connections/${editing.id}`, form);
-        addToast('Connection updated', 'success');
-      } else {
-        await api.post('/gitlab-connections', form);
-        addToast('Connection created', 'success');
-      }
-      setShowModal(false);
-      load();
-    } catch (err: any) {
-      addToast(err?.response?.data?.error || 'Failed to save', 'error');
-    } finally {
+      await api.delete(`/gitlab-connections/${c.id}`);
+      addToast(`Deleted ${c.name}`, 'success');
+      list.reload();
+    } catch (err) {
+      addToast(errorMessage(err, 'Failed to delete the connection'), 'error');
+    }
+  };
+
+  return (
+    <div className="page">
+      <PageHeader
+        title="GitLab Connections"
+        subtitle="The GitLab instance SecMan discovers and scans projects on"
+        actions={<button type="button" className="btn-primary" onClick={() => setEditing('new')}>Add connection</button>}
+      />
+
+      <TestConnection />
+
+      {list.error && <LoadError message={list.error} onRetry={list.reload} />}
+
+      {!list.data ? (
+        !list.error && <Loading>Loading connections...</Loading>
+      ) : connections.length === 0 ? (
+        <EmptyState icon="link" title="No GitLab connections">
+          <p>Add your GitLab instance to start discovering projects.</p>
+          <button type="button" className="btn-primary" onClick={() => setEditing('new')}>Add connection</button>
+        </EmptyState>
+      ) : (
+        <>
+          {connections.length > 1 && (
+            <p className="form-help">
+              SecMan uses one connection, the oldest. The others are stored but not used.
+            </p>
+          )}
+          <div className="table-container">
+            <table className="data-table stack">
+              <thead>
+                <tr>
+                  <th>Name</th><th className="col-wide">URL</th><th>TLS check</th>
+                  <th>Page size</th><th>Retries</th><th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {connections.map((c) => (
+                  <tr key={c.id}>
+                    <td data-label="Name">
+                      <span className="cell-name">{c.name}</span>
+                      {c.id === inUse && connections.length > 1 && <span className="stamp status-completed">In use</span>}
+                    </td>
+                    <td data-label="URL" className="col-wide"><code className="package">{c.url}</code></td>
+                    <td data-label="TLS check">{c.verify_tls ? 'On' : <span className="error-text">Off</span>}</td>
+                    <td data-label="Page size" className="date">{c.page_size}</td>
+                    <td data-label="Retries" className="date">{c.max_retries}</td>
+                    <td data-label="Actions">
+                      <div className="cell-actions">
+                        <button type="button" className="btn-sm btn-edit" onClick={() => setEditing(c)}>Edit</button>
+                        <button type="button" className="btn-sm btn-delete" onClick={() => remove(c)}>Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {editing && (
+        <ConnectionForm
+          connection={editing === 'new' ? null : editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => { setEditing(null); list.reload(); }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ConnectionForm({ connection, onClose, onSaved }: {
+  connection: Connection | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [name, setName] = useState(connection?.name ?? '');
+  const [url, setURL] = useState(connection?.url ?? '');
+  const [token, setToken] = useState('');
+  const [verifyTLS, setVerifyTLS] = useState(connection?.verify_tls ?? true);
+  // Kept as text, so that a field can be emptied and 0 can be typed.
+  const [pageSize, setPageSize] = useState(String(connection?.page_size ?? 100));
+  const [retries, setRetries] = useState(String(connection?.max_retries ?? 3));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const { addToast } = useToast();
+
+  const within = (value: string, min: number, max: number) =>
+    /^\d+$/.test(value.trim()) && Number(value) >= min && Number(value) <= max;
+
+  const save = async () => {
+    const problem =
+      !name.trim() || !url.trim() || (!connection && !token) ? 'Name, URL and token are required'
+        : !within(pageSize, 1, 100) ? 'Page size must be a number from 1 to 100'
+          : !within(retries, 0, 10) ? 'Retries must be a number from 0 to 10'
+            : '';
+    setError(problem);
+    if (problem) return;
+
+    setSaving(true);
+    const body = {
+      name: name.trim(), url: url.trim(), token, verify_tls: verifyTLS,
+      page_size: Number(pageSize), max_retries: Number(retries),
+    };
+    try {
+      if (connection) await api.put(`/gitlab-connections/${connection.id}`, body);
+      else await api.post('/gitlab-connections', body);
+      addToast(connection ? `Saved ${body.name}` : `Added ${body.name}`, 'success');
+      onSaved();
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to save the connection'));
       setSaving(false);
     }
   };
 
-  const handleDelete = async (id: number) => {
-    if (!confirm('Delete this connection?')) return;
-    try {
-      await api.delete(`/gitlab-connections/${id}`);
-      addToast('Connection deleted', 'success');
-      load();
-    } catch {
-      addToast('Failed to delete', 'error');
-    }
-  };
+  return (
+    <Modal
+      title={connection ? 'Edit connection' : 'New connection'}
+      onClose={onClose}
+      onSubmit={save}
+      submitLabel={saving ? 'Saving...' : connection ? 'Save' : 'Add'}
+      busy={saving}
+      error={error}
+    >
+      <div className="field">
+        <label htmlFor="connection-name">Name</label>
+        <input id="connection-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Company GitLab" />
+      </div>
+      <div className="field">
+        <label htmlFor="connection-url">URL</label>
+        <input id="connection-url" type="url" value={url} onChange={(e) => setURL(e.target.value)} placeholder="https://gitlab.example.com" />
+      </div>
+      <div className="field">
+        <label htmlFor="connection-token">Access token</label>
+        <input id="connection-token" type="password" autoComplete="new-password" value={token}
+          onChange={(e) => setToken(e.target.value)} placeholder="Personal access token" />
+        {connection && (
+          <span className="field-help">
+            Leave blank to keep the current token. Changing the URL or turning off the TLS check needs it again.
+          </span>
+        )}
+      </div>
+      <div className="field-row">
+        <div className="field">
+          <label htmlFor="connection-page-size">Page size</label>
+          <input id="connection-page-size" type="number" min={1} max={100} value={pageSize} onChange={(e) => setPageSize(e.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="connection-retries">Retries</label>
+          <input id="connection-retries" type="number" min={0} max={10} value={retries} onChange={(e) => setRetries(e.target.value)} />
+        </div>
+      </div>
+      <div className="field-checkbox">
+        <label>
+          <input type="checkbox" checked={verifyTLS} onChange={(e) => setVerifyTLS(e.target.checked)} />
+          Check the TLS certificate
+        </label>
+      </div>
+    </Modal>
+  );
+}
 
-  const handleTest = async () => {
-    if (!testUrl || !testToken) {
-      addToast('Enter a URL and token to test', 'error');
+function TestConnection() {
+  const [url, setURL] = useState('');
+  const [token, setToken] = useState('');
+  const [verifyTLS, setVerifyTLS] = useState(true);
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<{ success: boolean; message: string } | null>(null);
+
+  const test = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!url.trim() || !token) {
+      setResult({ success: false, message: 'Enter a URL and a token to test' });
       return;
     }
     setTesting(true);
-    setTestResult(null);
+    setResult(null);
     try {
-      const { data } = await api.post('/gitlab-connections/test', { url: testUrl, token: testToken, verify_tls: testVerifyTls });
-      setTestResult(data.data);
-    } catch (err: any) {
-      setTestResult({ success: false, message: err?.response?.data?.error || 'Connection test failed' });
+      const { data } = await api.post('/gitlab-connections/test', { url: url.trim(), token, verify_tls: verifyTLS });
+      setResult(data.data);
+    } catch (err) {
+      setResult({ success: false, message: errorMessage(err, 'Connection test failed') });
     } finally {
       setTesting(false);
     }
   };
 
-  if (loading) {
-    return (
-      <div className="page-loading">
-        <div className="spinner" />
-        <p>Loading connections...</p>
-      </div>
-    );
-  }
-
   return (
-    <div className="page">
-      <div className="page-header">
-        <div>
-          <h1>GitLab Connections</h1>
-          <p>Manage your GitLab instances for project discovery</p>
-        </div>
-        {isAdmin && <button className="btn-primary" onClick={openCreate}>+ Add Connection</button>}
-      </div>
-
-      <div className="card test-card">
-        <h3>Test Connection</h3>
-        <div className="test-form">
-          <input placeholder="GitLab URL (e.g. https://gitlab.com)" value={testUrl} onChange={(e) => setTestUrl(e.target.value)} />
-          <input type="password" placeholder="Personal Access Token" value={testToken} onChange={(e) => setTestToken(e.target.value)} />
-          <label className="test-verify-tls">
-            <input type="checkbox" checked={testVerifyTls} onChange={(e) => setTestVerifyTls(e.target.checked)} />
-            Verify TLS
-          </label>
-          <button className="btn-secondary" onClick={handleTest} disabled={testing}>
-            {testing ? 'Testing...' : 'Test'}
-          </button>
-        </div>
-        {testResult && (
-          <div className={`test-result ${testResult.success ? 'success' : 'error'}`}>
-            {testResult.message}
-          </div>
-        )}
-      </div>
-
-      {connections.length === 0 ? (
-        <div className="empty-state">
-          <div className="empty-icon">▲</div>
-          <h3>No GitLab Connections</h3>
-          <p>Add your first GitLab instance to start discovering projects.</p>
-          {isAdmin && <button className="btn-primary" onClick={openCreate}>Add Connection</button>}
-        </div>
-      ) : (
-        <div className="table-container">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>URL</th>
-                <th>Verify TLS</th>
-                <th>Page Size</th>
-                <th>Max Retries</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {connections.map((c) => (
-                <tr key={c.id}>
-                  <td className="cell-name">{c.name}</td>
-                  <td className="cell-url">{c.url}</td>
-                  <td>{c.verify_tls ? '✓' : '✕'}</td>
-                  <td>{c.page_size}</td>
-                  <td>{c.max_retries}</td>
-                  <td className="cell-actions">
-                    {isAdmin && <button className="btn-sm btn-edit" onClick={() => openEdit(c)}>Edit</button>}
-                    {isAdmin && <button className="btn-sm btn-delete" onClick={() => handleDelete(c.id)}>Delete</button>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {showModal && (
-        <div className="modal-overlay" onClick={() => setShowModal(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h2>{editing ? 'Edit Connection' : 'New Connection'}</h2>
-            <div className="modal-form">
-              <div className="field">
-                <label>Name</label>
-                <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. My Company GitLab" />
-              </div>
-              <div className="field">
-                <label>URL</label>
-                <input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://gitlab.example.com" />
-              </div>
-              <div className="field">
-                <label>Token {editing && '(leave blank to keep current)'}</label>
-                <input value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} type="password" placeholder="Personal Access Token" />
-              </div>
-              <div className="field-row">
-                <div className="field">
-                  <label>Page Size</label>
-                  <input value={form.page_size} onChange={(e) => setForm({ ...form, page_size: parseInt(e.target.value) || 100 })} type="number" min={1} max={500} />
-                </div>
-                <div className="field">
-                  <label>Max Retries</label>
-                  <input value={form.max_retries} onChange={(e) => setForm({ ...form, max_retries: parseInt(e.target.value) || 3 })} type="number" min={0} max={10} />
-                </div>
-              </div>
-              <div className="field-checkbox">
-                <label>
-                  <input type="checkbox" checked={form.verify_tls} onChange={(e) => setForm({ ...form, verify_tls: e.target.checked })} />
-                  Verify TLS Certificate
-                </label>
-              </div>
-            </div>
-            <div className="modal-actions">
-              <button className="btn-secondary" onClick={() => setShowModal(false)}>Cancel</button>
-              <button className="btn-primary" onClick={handleSave} disabled={saving}>
-                {saving ? 'Saving...' : editing ? 'Update' : 'Create'}
-              </button>
-            </div>
-          </div>
+    <div className="card test-card">
+      <h2>Test a connection</h2>
+      <form className="test-form" onSubmit={test} noValidate>
+        <input type="url" aria-label="GitLab URL" placeholder="https://gitlab.example.com"
+          value={url} onChange={(e) => setURL(e.target.value)} />
+        <input type="password" aria-label="Access token" autoComplete="new-password" placeholder="Personal access token"
+          value={token} onChange={(e) => setToken(e.target.value)} />
+        <label className="test-verify-tls">
+          <input type="checkbox" checked={verifyTLS} onChange={(e) => setVerifyTLS(e.target.checked)} />
+          Verify TLS
+        </label>
+        <button type="submit" className="btn-secondary" disabled={testing}>{testing ? 'Testing...' : 'Test'}</button>
+      </form>
+      {result && (
+        <div className={`test-result ${result.success ? 'success' : 'error'}`} role="status">
+          {result.message}
         </div>
       )}
     </div>
