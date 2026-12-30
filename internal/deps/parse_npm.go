@@ -118,7 +118,62 @@ func (p *parsing) npmResolved(d *Dependency, resolved string) {
 	d.SourceURL = sourceAddress(resolved)
 	if !registryTarball(resolved) {
 		d.SourceType = SourceURL
+		return
 	}
+	// The address says what is installed, whatever the entry calls it.
+	name, version, ok := tarballPackage(d.SourceURL)
+	if !ok {
+		if officialAddress(EcosystemNPM, d.SourceURL) {
+			d.SourceType = SourceURL // not a form the registry serves
+		}
+		return
+	}
+	declared, _, _ := strings.Cut(d.Version, "+")
+	otherVersion := exactVersion.MatchString(d.Version) && version != d.Version && version != declared
+	if strings.EqualFold(name, d.Name) && !otherVersion {
+		return
+	}
+	d.Replaces = d.Name
+	if otherVersion {
+		d.Replaces += "@" + d.Version
+		d.Version = version
+	}
+	d.Name = name
+}
+
+// tarballPackage reads the package and version from the address of a registry
+// download.
+func tarballPackage(address string) (name, version string, ok bool) {
+	u, err := url.Parse(address)
+	if err != nil {
+		return "", "", false
+	}
+	before, file, found := strings.Cut(u.Path, "/-/")
+	if !found {
+		// GitHub Packages: /download/@owner/name/version/hash
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if u.Hostname() == "npm.pkg.github.com" && len(parts) >= 4 && parts[0] == "download" && strings.HasPrefix(parts[1], "@") {
+			return parts[1] + "/" + parts[2], parts[3], true
+		}
+		return "", "", false
+	}
+	segments := strings.Split(strings.Trim(before, "/"), "/")
+	n := len(segments)
+	name = segments[n-1]
+	if name == "" {
+		return "", "", false
+	}
+	// "name-1.2.3.tgz", which some registries put below the scope again.
+	file = file[strings.LastIndexByte(file, '/')+1:]
+	prefix, suffix := len(name)+1, len(".tgz")
+	if len(file) <= prefix+suffix || !strings.EqualFold(file[:prefix], name+"-") ||
+		!strings.EqualFold(file[len(file)-suffix:], ".tgz") {
+		return "", "", false
+	}
+	if n >= 2 && strings.HasPrefix(segments[n-2], "@") {
+		name = segments[n-2] + "/" + name
+	}
+	return name, file[prefix : len(file)-suffix], true
 }
 
 type packageJSON struct {
@@ -547,6 +602,10 @@ func (p *parsing) pnpmDocument(root *yaml.Node) {
 		if strings.Contains(source, ":") {
 			p.npmSpec(&d, source, 0)
 		}
+		d.Version = ""
+		if m := exactVersion.FindStringSubmatch(version); m != nil {
+			d.Version = m[1]
+		}
 		resolution := yamlGet(entry.value, "resolution")
 		if tarball := yamlString(resolution, "tarball"); tarball != "" {
 			p.npmResolved(&d, tarball)
@@ -556,10 +615,6 @@ func (p *parsing) pnpmDocument(root *yaml.Node) {
 		}
 		if folder := yamlString(resolution, "directory"); folder != "" {
 			p.setPath(&d, folder)
-		}
-		d.Version = ""
-		if m := exactVersion.FindStringSubmatch(version); m != nil {
-			d.Version = m[1]
 		}
 		p.add(d)
 	}

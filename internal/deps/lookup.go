@@ -111,16 +111,38 @@ func lookupName(d *Dependency) string {
 	return d.Name
 }
 
-// Check asks the public services about the dependencies whose names may be sent
-// to them and records the answers. It returns what could not be checked.
-func (c *Client) Check(ctx context.Context, dependencies []Dependency, private func(Dependency) bool) []string {
-	// A name that is private anywhere in the repository is private everywhere.
+// withheldNames are the packages whose names must not leave. A name that is
+// private anywhere in the repository is private everywhere.
+func withheldNames(dependencies []Dependency, private func(Dependency) bool) map[packageID]bool {
 	withheld := map[packageID]bool{}
 	for i := range dependencies {
 		if private(dependencies[i]) {
 			withheld[idOf(&dependencies[i])] = true
 		}
 	}
+	return withheld
+}
+
+// PublicNames reports which package names may be sent to a public service:
+// those that are listed, and private in none of their declarations.
+func PublicNames(dependencies []Dependency, private func(Dependency) bool) func(ecosystem, name string) bool {
+	withheld := withheldNames(dependencies, private)
+	listed := map[packageID]bool{}
+	for i := range dependencies {
+		if d := &dependencies[i]; d.SourceType == SourceRegistry && publicName(d.Name) {
+			listed[idOf(d)] = true
+		}
+	}
+	return func(ecosystem, name string) bool {
+		id := packageID{ecosystem, canonicalName(ecosystem, name)}
+		return listed[id] && !withheld[id]
+	}
+}
+
+// Check asks the public services about the dependencies whose names may be sent
+// to them and records the answers. It returns what could not be checked.
+func (c *Client) Check(ctx context.Context, dependencies []Dependency, private func(Dependency) bool) []string {
+	withheld := withheldNames(dependencies, private)
 	var eligible []int
 	for i := range dependencies {
 		d := &dependencies[i]
@@ -414,6 +436,7 @@ func (c *Client) checkAdvisories(ctx context.Context, dependencies []Dependency,
 		}
 		for _, j := range wanted[t] {
 			dependencies[j].Advisories = advisories
+			dependencies[j].checked = true
 		}
 	}
 	var notes []string

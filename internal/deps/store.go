@@ -277,7 +277,8 @@ func (s *Store) AuditLog(limit int) ([]AuditEntry, error) {
 
 // The columns a dependency is stored in, in the order of values and scanRecord.
 const recordColumns = "ecosystem, name, spec, version, source_type, source_url, extra_sources, file_path, " +
-	"line_number, direct, scope, replaces, git_ref, pinned, outside_repo, note, lookup_state, advisories"
+	"line_number, direct, scope, replaces, git_ref, pinned, outside_repo, note, lookup_state, advisories, " +
+	"own_package, private_scope"
 
 func jsonList(value any, length int) string {
 	if length == 0 {
@@ -293,7 +294,8 @@ func jsonList(value any, length int) string {
 func values(d Dependency) []any {
 	return []any{d.Ecosystem, d.Name, d.Spec, d.Version, d.SourceType, d.SourceURL,
 		jsonList(d.ExtraSources, len(d.ExtraSources)), d.File, d.Line, d.Direct, d.Scope, d.Replaces, d.GitRef,
-		d.Pinned, d.OutsideRepo, d.Note, d.Lookup, jsonList(d.Advisories, len(d.Advisories))}
+		d.Pinned, d.OutsideRepo, d.Note, d.Lookup, jsonList(d.Advisories, len(d.Advisories)),
+		d.OwnPackage, d.PrivateScope}
 }
 
 // scanRecord reads the leading columns of a row followed by recordColumns.
@@ -302,7 +304,7 @@ func scanRecord(rows *sql.Rows, leading ...any) (Dependency, error) {
 	var extras, advisories string
 	targets := append(leading, &d.Ecosystem, &d.Name, &d.Spec, &d.Version, &d.SourceType, &d.SourceURL,
 		&extras, &d.File, &d.Line, &d.Direct, &d.Scope, &d.Replaces, &d.GitRef,
-		&d.Pinned, &d.OutsideRepo, &d.Note, &d.Lookup, &advisories)
+		&d.Pinned, &d.OutsideRepo, &d.Note, &d.Lookup, &advisories, &d.OwnPackage, &d.PrivateScope)
 	if err := rows.Scan(targets...); err != nil {
 		return d, err
 	}
@@ -339,12 +341,12 @@ func (s *Store) Save(tx *sql.Tx, scan Scan, found []Dependency, superseded func(
 	}
 
 	type record struct {
-		id   int64
-		file string
+		id               int64
+		file, advisories string
 	}
 	existing := map[string]record{}
 	rows, err := tx.Query(s.db.Rebind(
-		"SELECT id, fingerprint, file_path FROM dependency_records WHERE project_id = ? AND branch = ?"),
+		"SELECT id, fingerprint, file_path, advisories FROM dependency_records WHERE project_id = ? AND branch = ?"),
 		scan.ProjectID, scan.Branch)
 	if err != nil {
 		return err
@@ -353,7 +355,7 @@ func (s *Store) Save(tx *sql.Tx, scan Scan, found []Dependency, superseded func(
 	for rows.Next() {
 		var r record
 		var key string
-		if err := rows.Scan(&r.id, &key, &r.file); err != nil {
+		if err := rows.Scan(&r.id, &key, &r.file, &r.advisories); err != nil {
 			return err
 		}
 		existing[key] = r
@@ -378,12 +380,19 @@ func (s *Store) Save(tx *sql.Tx, scan Scan, found []Dependency, superseded func(
 		occurrences[base]++
 		key := base + "-" + strconv.Itoa(occurrences[base])
 		seen[key] = true
+		r, stored := existing[key]
+		// Reports found before stay until they can be checked again.
+		if stored && !d.checked && len(d.Advisories) == 0 {
+			if err := json.Unmarshal([]byte(r.advisories), &d.Advisories); err != nil {
+				return err
+			}
+		}
 		v := policy.Evaluate(d, scan.ProjectID)
 		verdict := []any{v.Severity.String(), int(v.Severity), v.Category, v.Reason, v.RuleID}
 
 		var args []any
 		statement := insert
-		if r, ok := existing[key]; ok {
+		if stored {
 			statement = update
 			args = append(append(append(append(args, scan.JobID), values(d)...), verdict...), now, r.id)
 		} else {

@@ -83,18 +83,20 @@ type Dependency struct {
 	Scope     string
 
 	ExtraSources []string // further places the package may be fetched from
-	Replaces     string   // the module this one stands in for
+	Replaces     string   // the package or module this one stands in for
 	GitRef       string
 	Pinned       bool // the git ref is a full commit
 	OutsideRepo  bool // the path leaves the repository
 	Note         string
 	OwnPackage   bool // the repository itself defines a package of this name
+	PrivateScope bool // the npm scope has a private registry in the repository
 
 	Lookup     string
 	Advisories []Advisory
 
-	owner    string // the workspace folder an npm lockfile entry belongs to
-	withheld bool   // the name must not be sent to a public service
+	owner   string // the workspace folder an npm lockfile entry belongs to
+	public  bool   // a lockfile shows that it is on the public registry
+	checked bool   // its advisories were looked up successfully
 }
 
 // Severity ranks a verdict. A higher value is worse.

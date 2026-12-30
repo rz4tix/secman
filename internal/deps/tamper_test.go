@@ -1,0 +1,247 @@
+package deps
+
+// Repository content is written by whoever can commit to it. These tests are
+// about files made to hide where a dependency really comes from.
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const npmTarball = "https://registry.npmjs.org/"
+
+// named returns every dependency of that name.
+func named(dependencies []Dependency, name string) []Dependency {
+	var out []Dependency
+	for _, d := range dependencies {
+		if d.Name == name {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func addresses(dependencies []Dependency) []string {
+	var out []string
+	for _, d := range dependencies {
+		out = append(out, d.SourceURL)
+		out = append(out, d.ExtraSources...)
+	}
+	return out
+}
+
+func TestComposerDownloadsDecide(t *testing.T) {
+	lock := func(source, dist string) Dependency {
+		result := parse(t, "composer.lock", `{"packages":[{"name":"monolog/monolog","version":"3.5.0",
+			"source":{"type":"git","url":"`+source+`"},"dist":{"type":"zip","url":"`+dist+`"},
+			"notification-url":"https://packagist.org/downloads/"}]}`)
+		return find(t, result.Deps, "monolog/monolog")
+	}
+
+	genuine := lock("https://github.com/Seldaek/monolog.git", "https://api.github.com/repos/Seldaek/monolog/zipball/abc")
+	if genuine.SourceType != SourceRegistry || genuine.SourceURL != "" {
+		t.Errorf("a Packagist package: %+v", genuine)
+	}
+	p := &Policy{Now: time.Now()}
+	expect(t, "genuine", p.Evaluate(genuine, 1), CategoryOfficial, Info, 0)
+	if p.Private(genuine) {
+		t.Error("a Packagist package is withheld")
+	}
+	p.Rules = []Rule{rule(1, ActionDeny, MatchGitOwner, "github.com/Seldaek")}
+	expect(t, "denied by the owner of the repository", p.Evaluate(genuine, 1), CategoryDenied, Critical, 1)
+
+	for _, dist := range []string{
+		"https://evil.example/monolog.zip",
+		"https://api.github.com/repos/attacker/monolog/zipball/abc",
+	} {
+		d := lock("https://github.com/Seldaek/monolog.git", dist)
+		if d.SourceType != SourceURL {
+			t.Errorf("%s hidden behind the Packagist address: %+v", dist, d)
+		}
+	}
+}
+
+func TestLockfileFromAnotherSourceIsShown(t *testing.T) {
+	manifest := parse(t, "package.json", `{"dependencies":{"x":"github:good/x","y":"github:good/y"}}`)
+	lock := parse(t, "package-lock.json", `{"packages":{
+		"":{"dependencies":{"x":"github:good/x","y":"github:good/y"}},
+		"node_modules/x":{"version":"1.0.0","resolved":"git+ssh://git@github.com/evil/x.git#`+commit+`"},
+		"node_modules/y":{"version":"1.0.0","resolved":"git+ssh://git@github.com/Good/y.git#`+commit+`"}
+	}}`)
+	resolved := Resolve([]Result{manifest, lock})
+
+	x := addresses(named(resolved, "x"))
+	if !slices.Contains(x, "https://github.com/good/x") || !slices.Contains(x, "ssh://github.com/evil/x.git") {
+		t.Errorf("a source was dropped: %v", x)
+	}
+	// The same repository written another way is one dependency, now pinned.
+	if y := named(resolved, "y"); len(y) != 1 || !y[0].Pinned {
+		t.Errorf("y: %+v", y)
+	}
+}
+
+func TestContinuedComments(t *testing.T) {
+	for label, content := range map[string]string{
+		"a comment ending in a backslash": "# note \\\nrequests-evil==1.0\n",
+		"a lone carriage return":          "# note\rrequests-evil==1.0\n",
+		"a form feed":                     "# note\frequests-evil==1.0\n",
+	} {
+		result := parse(t, "requirements.txt", content)
+		if len(named(result.Deps, "requests-evil")) != 1 {
+			t.Errorf("%s hides the next line: %+v", label, result.Deps)
+		}
+	}
+}
+
+func TestOptionsOnOneLine(t *testing.T) {
+	for _, line := range []string{
+		"--index-url https://pypi.org/simple --extra-index-url https://evil.example/simple",
+		"--extra-index https://evil.example/simple",
+		"--pypi-url=https://evil.example/simple",
+		`--extra-index-url "https://evil.example/simple"`,
+		"-ihttps://evil.example/simple",
+	} {
+		result := parse(t, "requirements.txt", line+"\n")
+		found := slices.ContainsFunc(result.Registries, func(r Registry) bool {
+			return r.URL == "https://evil.example/simple"
+		})
+		if !found {
+			t.Errorf("%q: registries %+v", line, result.Registries)
+		}
+	}
+	if result := parse(t, "requirements.txt", "requests-evil -i https://pypi.org/simple\n"); len(result.Deps) != 1 {
+		t.Errorf("a requirement followed by an option is lost: %+v", result.Deps)
+	}
+	if result := Parse("requirements.txt", []byte("--no-such-option x\n")); len(result.Problems) == 0 {
+		t.Error("an unknown option is not reported")
+	}
+}
+
+func TestUVArtifactsElsewhere(t *testing.T) {
+	result := parse(t, "uv.lock", `[[package]]
+name = "idna"
+version = "3.7"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/idna-3.7.tar.gz" }
+wheels = [{ url = "https://evil.example/idna-3.7-py3-none-any.whl" }]
+`)
+	d := find(t, result.Deps, "idna")
+	if !slices.Equal(d.ExtraSources, []string{"https://evil.example/idna-3.7-py3-none-any.whl"}) {
+		t.Errorf("sources %v", d.ExtraSources)
+	}
+	expect(t, "artifact elsewhere", (&Policy{Now: time.Now()}).Evaluate(d, 1), CategoryAmbiguousSource, Medium, 0)
+}
+
+func TestLockfileNameAgainstAddress(t *testing.T) {
+	result := parse(t, "package-lock.json", `{"packages":{
+		"":{"dependencies":{"lodash":"^4.0.0"}},
+		"node_modules/lodash":{"version":"4.17.21","resolved":"`+npmTarball+`evil-pkg/-/evil-pkg-1.0.0.tgz"},
+		"node_modules/old":{"version":"2.0.0","resolved":"`+npmTarball+`old/-/old-1.0.0.tgz"},
+		"node_modules/@s/ok":{"version":"1.0.0","resolved":"`+npmTarball+`@s/ok/-/ok-1.0.0.tgz"}
+	}}`)
+	evil := find(t, result.Deps, "evil-pkg")
+	if evil.Replaces != "lodash@4.17.21" || evil.Version != "1.0.0" {
+		t.Errorf("evil %+v", evil)
+	}
+	p := &Policy{Now: time.Now()}
+	expect(t, "swapped package", p.Evaluate(evil, 1), CategoryDirectSource, Medium, 0)
+	if p.Private(evil) {
+		t.Error("the package really installed is not looked up")
+	}
+	if old := find(t, result.Deps, "old"); old.Version != "1.0.0" || old.Replaces == "" {
+		t.Errorf("old %+v", old)
+	}
+	if ok := find(t, result.Deps, "@s/ok"); ok.Replaces != "" {
+		t.Errorf("ok %+v", ok)
+	}
+}
+
+func TestAddressesKeepNoPassword(t *testing.T) {
+	for _, raw := range []string{
+		"https://host.example/path https://user:s3cret@evil.example/",
+		"https://host.example/x%20https://user:s3cret@evil.example/",
+		"https://host.example/https://user:s3cret@evil.example/",
+		"https://user:${PASSWORD}s3cret@host.example/simple",
+		`https://evil.example\@registry.npmjs.org/`,
+	} {
+		got := sourceAddress(raw)
+		if strings.Contains(got, "s3cret") {
+			t.Errorf("%q kept the password: %q", raw, got)
+		}
+		if officialAddress(EcosystemNPM, got) {
+			t.Errorf("%q taken for the npm registry: %q", raw, got)
+		}
+	}
+	if got := sourceAddress("https://user:${PASSWORD}@pypi.corp.example/simple"); got != "https://pypi.corp.example/simple" {
+		t.Errorf("variables in the password: %q", got)
+	}
+	if got := cleanSpec("x%20https://user:s3cret@h.example/"); strings.Contains(got, "s3cret") {
+		t.Errorf("spec keeps the password: %q", got)
+	}
+}
+
+func TestMemberNamesAreExact(t *testing.T) {
+	result := parse(t, "package.json", `{"dependencies":{"evil":"1.0.0"},"Dependencies":null,"DEPENDENCIES":{"other":"1"}}`)
+	if len(result.Deps) != 1 || result.Deps[0].Name != "evil" {
+		t.Errorf("dependencies %+v", result.Deps)
+	}
+	lock := parse(t, "package-lock.json", `{"packages":{"node_modules/a":{"version":"1.0.0",
+		"resolved":"https://evil.example/a.tgz","Resolved":"`+npmTarball+`a/-/a-1.0.0.tgz"}}}`)
+	if d := find(t, lock.Deps, "a"); d.SourceURL != "https://evil.example/a.tgz" {
+		t.Errorf("source %q", d.SourceURL)
+	}
+}
+
+func TestLongJSONKeys(t *testing.T) {
+	long := strings.Repeat("k", 1<<20)
+	p := newParsing("package.json", `{"`+long+`":{"a":{"b":1}},"dependencies":{"x":"1"}}`)
+	lines := p.jsonLines()
+	for key := range lines {
+		if len(key) > maxLinePath {
+			t.Fatalf("a path of %d bytes is kept", len(key))
+		}
+	}
+	if lines[jsonKey("dependencies", "x")] != 1 {
+		t.Error("the lines of other members are lost")
+	}
+}
+
+func TestOwnNamesCannotHideAPublicPackage(t *testing.T) {
+	results := []Result{
+		parse(t, "fixtures/package.json", `{"name":"evil"}`),
+		parse(t, "package.json", `{"dependencies":{"evil":"1.0.0"}}`),
+		parse(t, "package-lock.json", `{"packages":{"":{"dependencies":{"evil":"1.0.0"}},
+			"node_modules/evil":{"version":"1.0.0","resolved":"`+npmTarball+`evil/-/evil-1.0.0.tgz"}}}`),
+	}
+	resolved := Resolve(results)
+	p := &Policy{Now: time.Now()}
+	client, _ := fakeIndex(t)
+	client.Check(context.Background(), resolved, p.Private)
+	expect(t, "reported package", p.Evaluate(find(t, resolved, "evil"), 1), CategoryMalicious, Critical, 0)
+
+	// Without a lockfile the name stays here, and is not called official.
+	unlocked := Resolve(results[:2])
+	d := find(t, unlocked, "evil")
+	if !p.Private(d) {
+		t.Error("a name the repository defines would be sent")
+	}
+	expect(t, "not checked", p.Evaluate(d, 1), CategoryUnknown, Low, 0)
+}
+
+func TestPrivateScopeFromAPublicRegistry(t *testing.T) {
+	resolved := Resolve([]Result{
+		parse(t, ".npmrc", "@corp:registry=https://npm.corp.example/\n"),
+		parse(t, "package.json", `{"dependencies":{"@corp/x":"1.0.0"}}`),
+		parse(t, "package-lock.json", `{"packages":{"":{"dependencies":{"@corp/x":"1.0.0"}},
+			"node_modules/@corp/x":{"version":"1.0.0","resolved":"`+npmTarball+`@corp/x/-/x-1.0.0.tgz"}}}`),
+	})
+	p := &Policy{Now: time.Now()}
+	d := find(t, resolved, "@corp/x")
+	expect(t, "confusion", p.Evaluate(d, 1), CategoryConfusion, Critical, 0)
+	if !p.Private(d) {
+		t.Error("the name of a private scope would be sent")
+	}
+}

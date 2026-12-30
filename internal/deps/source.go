@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/rz4tix/secman/internal/redact"
@@ -35,9 +36,14 @@ func bounded(s string, n int) string {
 // "user:password@host:path", which is not a URL.
 var scpPassword = regexp.MustCompile(`(^|[\s='"@+])[A-Za-z0-9._\-]+:[^/\s@'"]+@([A-Za-z0-9.\-]+:)`)
 
+// A user or password of an address, whatever is written in front of the
+// scheme: "%20https://" hides it from a pattern that looks for a word.
+var anyUserinfo = regexp.MustCompile(`(://)[^/\s'"?#]*@`)
+
 // cleanSpec removes credentials from a value before it is kept.
 func cleanSpec(s string) string {
 	s = redact.Text(strings.TrimSpace(s))
+	s = anyUserinfo.ReplaceAllString(s, "${1}[redacted]@")
 	s = scpPassword.ReplaceAllString(s, "${1}[redacted]@${2}")
 	return bounded(s, maxText)
 }
@@ -50,6 +56,14 @@ func sourceAddress(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
+	}
+	// Text with a space in it is not one address, and a second one after the
+	// space could keep its password. A folder may have spaces in its name.
+	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		if strings.Contains(raw, "@") || strings.Contains(raw, "://") {
+			return unreadableAddress
+		}
+		return cleanSpec(raw)
 	}
 	raw = strings.TrimPrefix(raw, "git+")
 	// "sparse+https://" and "registry+https://" name a protocol after the plus.
@@ -66,7 +80,25 @@ func sourceAddress(raw string) string {
 		return cleanSpec(raw)
 	}
 
-	u, err := url.Parse(raw)
+	// The user and password are removed before parsing: a variable such as
+	// "${PASSWORD}" in them would make the whole address unreadable.
+	scheme, rest, _ := strings.Cut(raw, "://")
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	authority, tail := rest[:end], rest[end:]
+	// Some clients read "\" as "/", which would change what the host is.
+	if strings.Contains(authority, `\`) {
+		return unreadableAddress
+	}
+	authority = authority[strings.LastIndexByte(authority, '@')+1:]
+	// Another address inside the path must not carry a password either.
+	if i := strings.Index(tail, "://"); i >= 0 && strings.Contains(tail[i:], "@") {
+		return unreadableAddress
+	}
+
+	u, err := url.Parse(scheme + "://" + authority + tail)
 	if err != nil {
 		if strings.Contains(raw, "@") {
 			return unreadableAddress
@@ -134,6 +166,17 @@ func officialAddress(ecosystem, address string) bool {
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	return slices.Contains(officialHosts[ecosystem], host)
+}
+
+// Hosts that keep source repositories.
+var codeHosts = []string{"github.com", "gitlab.com", "bitbucket.org"}
+
+// expectedDownload reports whether an address is one a package manager normally
+// downloads from for the public registry. Packagist keeps no files itself: its
+// packages come from the code hosts.
+func expectedDownload(ecosystem, address string) bool {
+	return officialAddress(ecosystem, address) ||
+		(ecosystem == EcosystemComposer && slices.Contains(codeHosts, hostOf(address)))
 }
 
 // insecureAddress reports whether fetching the address is not protected

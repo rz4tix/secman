@@ -289,9 +289,11 @@ func (r *Rule) matches(d *Dependency, address string) bool {
 	case MatchURLPrefix:
 		return prefixMatch(address, r.Value)
 	case MatchGitOwner:
-		// Go modules are named after the repository they come from.
+		// Go modules are named after the repository they come from, and some
+		// lockfiles record addresses on code hosts for registry packages.
 		if d.SourceType == SourceGit || d.SourceType == SourceURL ||
-			(d.Ecosystem == EcosystemGo && d.SourceType == SourceRegistry) {
+			(d.Ecosystem == EcosystemGo && d.SourceType == SourceRegistry) ||
+			slices.Contains(codeHosts, hostOf(address)) {
 			return ownerMatch(address, r.Value)
 		}
 	case MatchPackageExact:
@@ -342,7 +344,7 @@ func (p *Policy) trusted(host string) bool {
 
 // approvedExtra reports whether an additional source needs no attention.
 func (p *Policy) approvedExtra(d *Dependency, address string, projectID int64) bool {
-	return officialAddress(d.Ecosystem, address) || p.trusted(hostOf(address)) || p.allows(d, address, projectID)
+	return expectedDownload(d.Ecosystem, address) || p.trusted(hostOf(address)) || p.allows(d, address, projectID)
 }
 
 func (p *Policy) extrasApproved(d *Dependency, projectID int64) bool {
@@ -465,8 +467,8 @@ func (p *Policy) Evaluate(d Dependency, projectID int64) Verdict {
 		verdict.Reason += "; the git ref is not pinned to a full commit"
 	}
 
-	local := d.SourceType == SourceWorkspace || (d.SourceType == SourcePath && !d.OutsideRepo)
-	if p.Mode == ModeStrict && verdict.Category != CategoryApproved && !local && verdict.Severity < Medium {
+	if p.Mode == ModeStrict && verdict.Category != CategoryApproved && verdict.Category != CategoryLocal &&
+		verdict.Severity < Medium {
 		verdict = Verdict{Severity: Medium, Category: CategoryNotAllowed, Reason: "Not explicitly allowed (strict mode)"}
 	}
 	if len(possible) > 0 {
@@ -518,14 +520,26 @@ func (p *Policy) classify(d *Dependency, projectID int64) Verdict {
 	if d.SourceURL != "" && !officialAddress(d.Ecosystem, d.SourceURL) {
 		return verdict(High, CategoryUnapprovedRegistry, "Comes from a registry that is not approved: "+hostOrAddress(d.SourceURL))
 	}
+	if d.PrivateScope && d.SourceURL != "" {
+		return verdict(Critical, CategoryConfusion, "Its scope has a private registry, but it is fetched from a public one")
+	}
 	for _, address := range d.ExtraSources {
 		if !p.approvedExtra(d, address, projectID) {
 			return verdict(Medium, CategoryAmbiguousSource, "May also be fetched from "+hostOrAddress(address))
 		}
 	}
+	// A name that is withheld from the public index is never called official.
 	switch {
-	case d.Replaces != "":
+	case d.Replaces != "" && d.Ecosystem == EcosystemGo:
 		return verdict(Medium, CategoryDirectSource, "Replaces "+d.Replaces+" with another module")
+	case d.Replaces != "":
+		return verdict(Medium, CategoryDirectSource, "Installed in place of "+d.Replaces)
+	case d.PrivateScope:
+		return verdict(Low, CategoryUnknown, "Not checked: its scope has a private registry in this repository")
+	case d.OwnPackage && d.Ecosystem == EcosystemMaven:
+		return verdict(Info, CategoryLocal, "A module of this repository")
+	case d.OwnPackage && d.SourceURL == "":
+		return verdict(Low, CategoryUnknown, "Not checked: the repository itself defines a package of this name")
 	case d.Lookup == LookupNotFound:
 		return verdict(High, CategoryNotFound, "Not found in the public package index")
 	case d.Lookup == LookupUnknown:
@@ -548,14 +562,15 @@ func privateDomain(host string) bool {
 // registry.
 func (p *Policy) Private(d Dependency) bool {
 	switch {
-	case d.SourceType != SourceRegistry, d.Ecosystem == EcosystemGit, d.OwnPackage, d.withheld,
-		d.Replaces != "", p.internalName(&d) != nil:
+	case d.SourceType != SourceRegistry, d.Ecosystem == EcosystemGit, d.PrivateScope, p.internalName(&d) != nil:
+		return true
+	case d.OwnPackage && !officialAddress(d.Ecosystem, d.SourceURL), d.Replaces != "" && d.Ecosystem == EcosystemGo:
 		return true
 	case d.SourceURL != "" && !officialAddress(d.Ecosystem, d.SourceURL):
 		return true
 	}
 	for _, address := range d.ExtraSources {
-		if !officialAddress(d.Ecosystem, address) {
+		if !expectedDownload(d.Ecosystem, address) {
 			return true
 		}
 	}

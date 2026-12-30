@@ -2,6 +2,7 @@ package deps
 
 import (
 	"cmp"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -90,13 +91,24 @@ func Resolve(results []Result) []Dependency {
 		return settings
 	}
 
+	// Packages that a lockfile shows to be on the public registry. Their names
+	// are public, whatever the repository calls its own packages.
+	public := map[packageID]bool{}
+	for _, r := range results {
+		for _, d := range r.Deps {
+			if r.Locked && d.SourceType == SourceRegistry && (d.public || officialAddress(d.Ecosystem, d.SourceURL)) {
+				public[idOf(&d)] = true
+			}
+		}
+	}
+
 	entries := make([]resolvedEntry, 0, total)
 	for _, r := range results {
 		for _, d := range r.Deps {
 			id := idOf(&d)
 			d.OwnPackage = local[id]
 			if scope, _, scoped := strings.Cut(id.name, "/"); scoped && d.Ecosystem == EcosystemNPM {
-				d.withheld = privateScopes[scope]
+				d.PrivateScope = privateScopes[scope]
 			}
 			// A package of an npm workspace is linked, not downloaded.
 			if workspaces && !r.Locked && d.Ecosystem == EcosystemNPM && d.OwnPackage &&
@@ -112,6 +124,11 @@ func Resolve(results []Result) []Dependency {
 		}
 	}
 
+	for i := range entries {
+		if d := &entries[i].dep; d.OwnPackage && public[idOf(d)] {
+			d.OwnPackage = false
+		}
+	}
 	applyManagedVersions(entries)
 	consumed := mergeLocked(entries)
 
@@ -133,10 +150,23 @@ func Resolve(results []Result) []Dependency {
 	return dependencies
 }
 
+// addSource adds a further place a dependency may be fetched from.
+func addSource(d *Dependency, address string) {
+	if address != "" && address != d.SourceURL && !slices.Contains(d.ExtraSources, address) && len(d.ExtraSources) < 20 {
+		d.ExtraSources = append(slices.Clip(d.ExtraSources), address)
+	}
+}
+
 // applyRegistries gives a registry dependency the source that the settings
 // choose for it.
 func applyRegistries(d *Dependency, settings []Registry) {
-	if d.SourceType != SourceRegistry || d.SourceURL != "" {
+	if d.SourceType != SourceRegistry {
+		return
+	}
+	// npm fetches an address of its public registry, as a lockfile records it,
+	// from the configured registry instead.
+	locked := d.SourceURL != ""
+	if locked && (d.Ecosystem != EcosystemNPM || hostOf(d.SourceURL) != "registry.npmjs.org") {
 		return
 	}
 	var scoped, chosen []Registry
@@ -158,14 +188,23 @@ func applyRegistries(d *Dependency, settings []Registry) {
 	nearest := func(a, b Registry) int {
 		return cmp.Compare(strings.Count(b.File, "/"), strings.Count(a.File, "/"))
 	}
+	slices.SortStableFunc(scoped, nearest)
+	slices.SortStableFunc(chosen, nearest)
+	if locked {
+		if len(scoped) > 0 {
+			chosen = scoped
+		}
+		if len(chosen) > 0 && !officialAddress(d.Ecosystem, chosen[0].URL) {
+			addSource(d, chosen[0].URL)
+		}
+		return
+	}
 	if len(scoped) > 0 {
 		// Packages of a scope with its own registry are fetched only from it.
-		slices.SortStableFunc(scoped, nearest)
 		d.SourceURL = scoped[0].URL
 		return
 	}
 	if len(chosen) > 0 {
-		slices.SortStableFunc(chosen, nearest)
 		d.SourceURL = chosen[0].URL
 		for _, other := range chosen[1:] {
 			if other.File == chosen[0].File {
@@ -174,9 +213,7 @@ func applyRegistries(d *Dependency, settings []Registry) {
 		}
 	}
 	for _, address := range additional {
-		if address != d.SourceURL && !slices.Contains(d.ExtraSources, address) && len(d.ExtraSources) < 20 {
-			d.ExtraSources = append(d.ExtraSources, address)
-		}
+		addSource(d, address)
 	}
 }
 
@@ -246,8 +283,7 @@ func mergeLocked(entries []resolvedEntry) []bool {
 				if folder == "." {
 					folder = ""
 				}
-				if j := pickLocked(*d, entries, candidates, folder); j >= 0 {
-					mergeInto(d, entries[j].dep)
+				if j := pickLocked(*d, entries, candidates, folder); j >= 0 && mergeInto(d, entries[j].dep) {
 					consumed[j] = true
 				}
 				break
@@ -287,19 +323,60 @@ func pickLocked(d Dependency, entries []resolvedEntry, candidates []int, folder 
 	return candidates[0]
 }
 
-// mergeInto adds what was installed to a declaration.
-func mergeInto(d *Dependency, installed Dependency) {
+// repository is a git address reduced to what names the repository, so that
+// "https://github.com/O/R" and "ssh://github.com/o/r.git" are the same.
+func repository(address string) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Hostname() == "" {
+		return address
+	}
+	return strings.ToLower(u.Hostname() + "/" + strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git"))
+}
+
+// mergeInto adds what was installed to a declaration. It reports false, and
+// changes nothing, when the lockfile installs from somewhere else than was
+// declared: both are then listed, so that neither source is hidden.
+func mergeInto(d *Dependency, installed Dependency) bool {
+	switch {
+	case d.SourceType == SourceRegistry && installed.SourceType == SourceRegistry:
+		// The address in the lockfile is the one fetched. A registry that the
+		// settings name instead is still a place it may come from.
+		if installed.SourceURL != "" {
+			configured := d.SourceURL
+			d.SourceURL = installed.SourceURL
+			if host := hostOf(configured); host != "" && host != hostOf(installed.SourceURL) {
+				addSource(d, configured)
+			}
+		}
+		for _, address := range installed.ExtraSources {
+			addSource(d, address)
+		}
+	case d.SourceType == SourceRegistry:
+		// The declaration asks for a version; the lockfile says where it is from.
+		d.SourceType, d.SourceURL = installed.SourceType, installed.SourceURL
+		d.GitRef, d.Pinned, d.OutsideRepo = installed.GitRef, installed.Pinned, installed.OutsideRepo
+		d.ExtraSources = installed.ExtraSources
+	case d.SourceType == SourceGit && installed.SourceType == SourceGit:
+		if repository(d.SourceURL) != repository(installed.SourceURL) || (d.Pinned && d.GitRef != installed.GitRef) {
+			return false
+		}
+		if installed.Pinned && !d.Pinned {
+			d.GitRef, d.Pinned = installed.GitRef, true
+		}
+	case d.SourceType == SourceURL && (installed.SourceType == SourceURL || installed.SourceType == SourceRegistry):
+		if d.SourceURL != installed.SourceURL {
+			return false
+		}
+	case (d.SourceType == SourcePath || d.SourceType == SourceWorkspace) &&
+		(installed.SourceType == SourcePath || installed.SourceType == SourceWorkspace):
+		if d.SourceURL != "" && installed.SourceURL != "" && d.SourceURL != installed.SourceURL {
+			return false
+		}
+	default:
+		return false
+	}
 	if installed.Version != "" {
 		d.Version = installed.Version
 	}
-	switch {
-	case installed.SourceType != SourceRegistry && d.SourceType == SourceRegistry:
-		d.SourceType, d.SourceURL = installed.SourceType, installed.SourceURL
-		d.GitRef, d.Pinned, d.OutsideRepo = installed.GitRef, installed.Pinned, installed.OutsideRepo
-		d.ExtraSources = nil
-	case installed.SourceType == SourceRegistry && d.SourceType == SourceRegistry && installed.SourceURL != "":
-		d.SourceURL, d.ExtraSources = installed.SourceURL, installed.ExtraSources
-	case d.SourceType == SourceGit && installed.SourceType == SourceGit && installed.Pinned && !d.Pinned:
-		d.GitRef, d.Pinned = installed.GitRef, true
-	}
+	return true
 }

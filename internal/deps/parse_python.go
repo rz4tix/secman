@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -59,66 +61,218 @@ func stripComment(line string) string {
 	return strings.TrimSpace(line)
 }
 
-// option reads a pip option such as "-r x", "-rx" or "--requirement=x".
-func option(line, short, long string) (string, bool) {
-	var rest string
-	switch {
-	case strings.HasPrefix(line, long):
-		rest = line[len(long):]
-		if rest != "" && !strings.ContainsRune(" \t=", rune(rest[0])) {
-			return "", false
+// The long options pip accepts in a requirements file, and whether each takes a
+// value.
+var pipLongOptions = map[string]bool{
+	"index-url": true, "pypi-url": true, "extra-index-url": true, "find-links": true,
+	"requirement": true, "constraint": true, "editable": true, "trusted-host": true,
+	"no-binary": true, "only-binary": true, "use-feature": true, "config-settings": true,
+	"global-option": true, "install-option": true, "hash": true, "all-releases": true, "only-final": true,
+	"no-index": false, "prefer-binary": false, "require-hashes": false, "pre": false,
+}
+
+var pipShortOptions = map[byte]string{'i': "index-url", 'f': "find-links", 'r': "requirement", 'c': "constraint", 'e': "editable"}
+
+// pipOption reads one word that sets an option. attached is a value written in
+// the same word, as in "-rx" and "--requirement=x".
+func pipOption(word string) (name, attached string, hasValue, ok bool) {
+	long, isLong := strings.CutPrefix(word, "--")
+	if !isLong {
+		if len(word) < 2 {
+			return "", "", false, false
 		}
-	case short != "" && strings.HasPrefix(line, short) && !strings.HasPrefix(line, "--"):
-		rest = line[len(short):]
-	default:
-		return "", false
+		name, ok = pipShortOptions[word[1]]
+		return name, word[2:], len(word) > 2, ok
 	}
-	rest = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest), "="))
-	return unquote(rest), true
+	long, attached, hasValue = strings.Cut(long, "=")
+	name = long
+	if _, exact := pipLongOptions[name]; !exact {
+		// pip takes a beginning that only one option has for the whole name.
+		name = ""
+		for full := range pipLongOptions {
+			if long != "" && strings.HasPrefix(full, long) {
+				if name != "" {
+					return "", "", false, false
+				}
+				name = full
+			}
+		}
+	}
+	if name == "pypi-url" {
+		name = "index-url"
+	}
+	return name, attached, hasValue, name != ""
+}
+
+// shellWords splits a line as Python's shlex does, which pip uses for options.
+func shellWords(line string) ([]string, bool) {
+	var words []string
+	var word strings.Builder
+	quote, started, escaped := rune(0), false, false
+	for _, c := range line {
+		switch {
+		case escaped:
+			// Inside double quotes only a quote or a backslash can be escaped.
+			if quote == '"' && c != '"' && c != '\\' {
+				word.WriteByte('\\')
+			}
+			word.WriteRune(c)
+			escaped = false
+		case c == quote:
+			quote = 0
+		case quote == '\'':
+			word.WriteRune(c)
+		case c == '\\':
+			escaped, started = true, true
+		case quote == '"':
+			word.WriteRune(c)
+		case c == '"' || c == '\'':
+			quote, started = c, true
+		case c == ' ' || c == '\t':
+			if started {
+				words = append(words, word.String())
+				word.Reset()
+				started = false
+			}
+		default:
+			word.WriteRune(c)
+			started = true
+		}
+	}
+	if quote != 0 || escaped {
+		return nil, false
+	}
+	if started {
+		words = append(words, word.String())
+	}
+	return words, true
+}
+
+// pythonLines splits text where Python's str.splitlines does, so that no line
+// pip sees is taken for part of another.
+func pythonLines(content string) []string {
+	var lines []string
+	start := 0
+	for i, c := range content {
+		switch c {
+		case '\n', '\r', '\v', '\f', 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029:
+			if i < start { // the "\n" of "\r\n"
+				continue
+			}
+			lines = append(lines, content[start:i])
+			start = i + utf8.RuneLen(c)
+			if c == '\r' && strings.HasPrefix(content[start:], "\n") {
+				start++
+			}
+		}
+	}
+	return append(lines, content[start:])
+}
+
+type logicalLine struct {
+	number int
+	text   string
+}
+
+// joinLines joins lines ending in "\" as pip does: a line that is a comment
+// never continues onto the next one.
+func joinLines(lines []string) []logicalLine {
+	var joined []logicalLine
+	var pending strings.Builder
+	start := 0
+	for i, line := range lines {
+		comment := strings.HasPrefix(strings.TrimLeftFunc(line, unicode.IsSpace), "#")
+		if strings.HasSuffix(line, `\`) && !comment {
+			if start == 0 {
+				start = i + 1
+			}
+			// A requirement is never longer than this; the rest of a longer
+			// one is dropped and the line reported.
+			if pending.Len() <= maxRequirement {
+				pending.WriteString(strings.Trim(line, `\`))
+			}
+			continue
+		}
+		if comment {
+			line = " " + line
+		}
+		if start == 0 {
+			joined = append(joined, logicalLine{i + 1, line})
+			continue
+		}
+		pending.WriteString(line)
+		joined = append(joined, logicalLine{start, pending.String()})
+		pending.Reset()
+		start = 0
+	}
+	if start != 0 {
+		joined = append(joined, logicalLine{start, pending.String()})
+	}
+	return joined
 }
 
 func parseRequirements(p *parsing, constraint bool) {
 	scope := requirementScope(p.file, constraint)
-	lines := p.lines()
-	for i := 0; i < len(lines); i++ {
-		number := i + 1
-		line := lines[i]
-		if strings.HasSuffix(line, `\`) {
-			var joined strings.Builder
-			for strings.HasSuffix(lines[i], `\`) && i+1 < len(lines) {
-				joined.WriteString(strings.TrimSuffix(lines[i], `\`))
-				i++
-			}
-			joined.WriteString(lines[i])
-			line = joined.String()
-		}
-		line = stripComment(line)
-		// Options such as --hash follow the requirement itself.
-		if !strings.HasPrefix(line, "-") {
-			line, _, _ = strings.Cut(line, " --")
-		}
+	for _, logical := range joinLines(pythonLines(p.content)) {
+		number, line := logical.number, stripComment(logical.text)
 		if line == "" {
 			continue
 		}
-		if len(line) > maxRequirement {
-			p.problem("line %d is too long to be read", number)
-			continue
-		}
-		if !strings.HasPrefix(line, "-") {
+		// As pip does: what comes before the first word starting with "-" is
+		// the requirement, and the rest are options.
+		words := strings.Split(line, " ")
+		options := slices.IndexFunc(words, func(word string) bool { return strings.HasPrefix(word, "-") })
+		switch {
+		case options != 0:
+			// The options of a requirement, such as --hash, change no source.
+			if options > 0 {
+				line = strings.Join(words[:options], " ")
+			}
+			if len(line) > maxRequirement {
+				p.problem("line %d is too long to be read", number)
+				continue
+			}
 			p.requirement(line, number, scope, !constraint)
+		case len(line) > maxRequirement:
+			p.problem("line %d is too long to be read", number)
+		default:
+			p.pipOptions(line, number, scope, constraint)
+		}
+	}
+}
+
+// pipOptions reads a line of options; all of them apply.
+func (p *parsing) pipOptions(line string, number int, scope string, constraint bool) {
+	words, ok := shellWords(line)
+	if !ok {
+		p.problem("line %d could not be read", number)
+		return
+	}
+	for i := 0; i < len(words); i++ {
+		if !strings.HasPrefix(words[i], "-") {
+			continue // pip ignores it
+		}
+		name, value, hasValue, ok := pipOption(words[i])
+		if !ok {
+			p.problem("line %d has an option that is not recognised", number)
 			continue
 		}
-		if value, ok := option(line, "-r", "--requirement"); ok {
+		if !hasValue && pipLongOptions[name] && i+1 < len(words) {
+			i++
+			value = words[i]
+		}
+		switch name {
+		case "requirement":
 			p.include(value, constraint)
-		} else if value, ok := option(line, "-c", "--constraint"); ok {
+		case "constraint":
 			p.include(value, true)
-		} else if value, ok := option(line, "-e", "--editable"); ok {
+		case "editable":
 			p.requirement(value, number, scope, !constraint)
-		} else if value, ok := option(line, "-i", "--index-url"); ok {
+		case "index-url":
 			p.pipIndex(value, false)
-		} else if value, ok := option(line, "", "--extra-index-url"); ok {
+		case "extra-index-url":
 			p.pipIndex(value, true)
-		} else if value, ok := option(line, "-f", "--find-links"); ok {
+		case "find-links":
 			p.pipFindLinks(value)
 		}
 	}
@@ -732,6 +886,7 @@ func parsePoetryLock(p *parsing) {
 		}
 		source := table(entry["source"])
 		address := text(source["url"])
+		d.public = source == nil // Poetry records every source but PyPI
 		switch text(source["type"]) {
 		case "git":
 			ref := text(source["resolved_reference"])
@@ -770,6 +925,7 @@ func parseUVLock(p *parsing) {
 		case text(source["registry"]) != "":
 			if registry := text(source["registry"]); strings.Contains(registry, "://") {
 				d.SourceURL = sourceAddress(registry)
+				p.uvArtifacts(&d, entry)
 			} else {
 				p.setPath(&d, registry)
 			}
@@ -788,5 +944,22 @@ func parseUVLock(p *parsing) {
 			}
 		}
 		p.add(d)
+	}
+}
+
+// uvArtifacts records where uv downloads the files of a package from, when that
+// is not the registry the entry names.
+func (p *parsing) uvArtifacts(d *Dependency, entry map[string]any) {
+	seen := map[string]bool{hostOf(d.SourceURL): true}
+	for _, item := range append(slices.Clone(list(entry["wheels"])), entry["sdist"]) {
+		address := text(table(item)["url"])
+		if address == "" {
+			continue
+		}
+		address = sourceAddress(address)
+		if host := hostOf(address); !seen[host] && !officialAddress(EcosystemPip, address) {
+			seen[host] = true
+			addSource(d, address)
+		}
 	}
 }

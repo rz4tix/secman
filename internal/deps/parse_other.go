@@ -2,7 +2,9 @@ package deps
 
 import (
 	"encoding/json"
+	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -99,7 +101,9 @@ func parseCargoLock(p *parsing) {
 			repository, commit, _ := strings.Cut(address, "#")
 			setGit(&d, sourceAddress(repository), bounded(cleanSpec(commit), 128))
 		case "registry", "sparse":
-			if registry := sourceAddress(address); !cratesIO(registry) {
+			if registry := sourceAddress(address); cratesIO(registry) {
+				d.public = true
+			} else {
 				d.SourceURL = registry
 			}
 		default:
@@ -441,6 +445,45 @@ type composerPackage struct {
 	NotificationURL string `json:"notification-url"`
 }
 
+// composerDownloads lists where Composer fetches a package from, in the form
+// rules are written for: the repository behind an address of the GitHub API.
+func composerDownloads(pkg *composerPackage) []string {
+	var addresses []string
+	for _, raw := range []string{pkg.Source.URL, pkg.Dist.URL} {
+		address := sourceAddress(raw)
+		if u, err := url.Parse(address); err == nil && u.Hostname() == "api.github.com" {
+			if parts := strings.Split(strings.Trim(u.Path, "/"), "/"); len(parts) >= 3 && parts[0] == "repos" {
+				address = "https://github.com/" + parts[1] + "/" + parts[2]
+			}
+		}
+		if address != "" && !slices.Contains(addresses, address) {
+			addresses = append(addresses, address)
+		}
+	}
+	return addresses
+}
+
+// unlikePackagist returns the download address that a package from Packagist
+// would not have, or "": one away from the code hosts, or a second GitHub
+// repository.
+func unlikePackagist(addresses []string) string {
+	first := ""
+	for _, address := range addresses {
+		if !expectedDownload(EcosystemComposer, address) {
+			return address
+		}
+		if hostOf(address) != "github.com" {
+			continue
+		}
+		if first == "" {
+			first = repository(address)
+		} else if first != repository(address) {
+			return address
+		}
+	}
+	return ""
+}
+
 func parseComposerLock(p *parsing) {
 	p.out.Locked = true
 	var lock struct {
@@ -460,15 +503,30 @@ func parseComposerLock(p *parsing) {
 				Version: strings.TrimPrefix(pkg.Version, "v"), Scope: section.scope,
 				Line: lines[jsonKey(section.key, strconv.Itoa(i), "name")]}
 			notify := hostOf(pkg.NotificationURL)
+			downloads := composerDownloads(&pkg)
 			switch {
 			case pkg.Source.Type == "path" || pkg.Dist.Type == "path":
 				p.setPath(&d, pkg.Dist.URL)
 			case notify == "packagist.org" || notify == "repo.packagist.org":
-				// from the public registry
+				// Naming Packagist proves nothing: Composer downloads from the
+				// addresses of the entry, so rules apply to those as well.
+				d.ExtraSources = downloads
+				if address := unlikePackagist(downloads); address != "" {
+					d.SourceType, d.SourceURL = SourceURL, address
+					d.Note = "the lockfile names Packagist but downloads from somewhere else"
+				} else {
+					d.public = true
+				}
 			case notify != "":
 				d.SourceURL = sourceAddress("https://" + notify)
+				d.ExtraSources = downloads
 			case pkg.Source.Type == "git":
 				setGit(&d, sourceAddress(pkg.Source.URL), bounded(cleanSpec(pkg.Source.Reference), 128))
+				for _, address := range downloads {
+					if repository(address) != repository(d.SourceURL) {
+						d.ExtraSources = append(d.ExtraSources, address)
+					}
+				}
 			case pkg.Dist.URL != "":
 				d.SourceType, d.SourceURL = SourceURL, sourceAddress(pkg.Dist.URL)
 			case pkg.Source.URL != "":

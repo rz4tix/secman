@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -28,6 +29,8 @@ const (
 	maxFileDependencies = 20000
 	maxFileProblems     = 10
 	maxJSONDepth        = 64
+	maxLinePath         = 1024    // bytes of one JSON member path whose line is kept
+	maxLineBytes        = 8 << 20 // of all the kept paths of a file
 )
 
 // Registry is a package source that a file sets for dependencies.
@@ -217,10 +220,29 @@ func setGit(d *Dependency, address, ref string) {
 	d.Pinned = isCommitSHA(ref)
 }
 
-// decodeJSON reads the file into v. Values of an unexpected type are skipped
-// and reported; a file that is not JSON is reported and not read.
+// decodeJSON reads the file into v. Member names are compared exactly, as the
+// package managers do: encoding/json alone lets "Dependencies" stand in for
+// "dependencies", which would hide them. Values of an unexpected type are
+// skipped and reported; a file that is not JSON is reported and not read.
 func (p *parsing) decodeJSON(v any) bool {
-	err := json.Unmarshal([]byte(p.content), v)
+	invalid := func() bool {
+		p.problem("not valid JSON")
+		return false
+	}
+	if !json.Valid([]byte(p.content)) {
+		return invalid()
+	}
+	decoder := json.NewDecoder(strings.NewReader(p.content))
+	decoder.UseNumber()
+	var document any
+	if err := decoder.Decode(&document); err != nil {
+		return invalid()
+	}
+	exact, err := json.Marshal(exactMembers(document, reflect.TypeOf(v)))
+	if err != nil {
+		return invalid()
+	}
+	err = json.Unmarshal(exact, v)
 	if err == nil {
 		return true
 	}
@@ -229,20 +251,68 @@ func (p *parsing) decodeJSON(v any) bool {
 		p.problem("unexpected value for %q; some entries were not read", mismatch.Field)
 		return true
 	}
-	p.problem("not valid JSON")
-	return false
+	return invalid()
+}
+
+var rawJSON = reflect.TypeOf(json.RawMessage(nil))
+
+// exactMembers drops the members of a decoded document that no field of t has
+// exactly the name of.
+func exactMembers(value any, t reflect.Type) any {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == rawJSON {
+		return value
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		members, ok := value.(map[string]any)
+		if !ok {
+			return value
+		}
+		kept := map[string]any{}
+		for i := range t.NumField() {
+			field := t.Field(i)
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if name == "" {
+				name = field.Name
+			}
+			if member, ok := members[name]; ok {
+				kept[name] = exactMembers(member, field.Type)
+			}
+		}
+		return kept
+	case reflect.Map:
+		if members, ok := value.(map[string]any); ok {
+			for key, member := range members {
+				members[key] = exactMembers(member, t.Elem())
+			}
+		}
+	case reflect.Slice:
+		if items, ok := value.([]any); ok {
+			for i, item := range items {
+				items[i] = exactMembers(item, t.Elem())
+			}
+		}
+	}
+	return value
 }
 
 // jsonKey joins the path of a member of a JSON document.
 func jsonKey(parts ...string) string { return strings.Join(parts, "\x00") }
 
-// jsonLines maps the path of every object member of the file to its line.
+// jsonLines maps the path of the object members of the file to their lines.
+// Very long paths are left out, so that a crafted file cannot use up memory.
 func (p *parsing) jsonLines() map[string]int {
 	lines := map[string]int{}
 	decoder := json.NewDecoder(strings.NewReader(p.content))
 	tooDeep := errors.New("too deep")
-	var walk func(path []string) error
-	walk = func(path []string) error {
+	kept := 0
+	// prefix is the path of the value being read. record turns false below a
+	// path that is too long to keep.
+	var walk func(prefix string, depth int, record bool) error
+	walk = func(prefix string, depth int, record bool) error {
 		token, err := decoder.Token()
 		if err != nil {
 			return err
@@ -251,8 +321,17 @@ func (p *parsing) jsonLines() map[string]int {
 		if !ok {
 			return nil
 		}
-		if len(path) > maxJSONDepth {
+		if depth > maxJSONDepth {
 			return tooDeep
+		}
+		child := func(key string) (string, bool) {
+			if !record || len(prefix)+len(key) >= maxLinePath {
+				return "", false
+			}
+			if depth == 0 {
+				return key, true
+			}
+			return jsonKey(prefix, key), true
 		}
 		switch delim {
 		case '{':
@@ -262,15 +341,19 @@ func (p *parsing) jsonLines() map[string]int {
 					return err
 				}
 				key, _ := keyToken.(string)
-				child := append(path[:len(path):len(path)], key)
-				lines[jsonKey(child...)] = p.line(int(decoder.InputOffset()))
-				if err := walk(child); err != nil {
+				at, keep := child(key)
+				if keep && kept < maxLineBytes {
+					lines[at] = p.line(int(decoder.InputOffset()))
+					kept += len(at)
+				}
+				if err := walk(at, depth+1, keep); err != nil {
 					return err
 				}
 			}
 		case '[':
 			for i := 0; decoder.More(); i++ {
-				if err := walk(append(path[:len(path):len(path)], strconv.Itoa(i))); err != nil {
+				at, keep := child(strconv.Itoa(i))
+				if err := walk(at, depth+1, keep); err != nil {
 					return err
 				}
 			}
@@ -278,7 +361,7 @@ func (p *parsing) jsonLines() map[string]int {
 		_, err = decoder.Token()
 		return err
 	}
-	_ = walk(nil) // lines that were not reached stay 0
+	_ = walk("", 0, true) // lines that were not reached stay 0
 	return lines
 }
 
