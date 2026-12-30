@@ -2,11 +2,13 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/rz4tix/secman/internal/api/response"
 	"github.com/rz4tix/secman/internal/auth"
 )
 
@@ -19,36 +21,44 @@ const (
 	UsernameKey contextKey = "username"
 	// RoleKey is the context key for the authenticated user's role.
 	RoleKey contextKey = "role"
+	// SessionIDKey is the context key for the caller's session.
+	SessionIDKey contextKey = "session_id"
 )
 
-// AuthMiddleware returns middleware that validates JWT tokens from the Authorization header.
-func AuthMiddleware(jwtManager *auth.JWTManager) func(http.Handler) http.Handler {
+// AuthMiddleware returns middleware that requires a valid access token from the
+// Authorization header, belonging to a session that has not been revoked.
+func AuthMiddleware(authService *auth.Service) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
-				http.Error(w, `{"success":false,"error":"missing authorization header"}`, http.StatusUnauthorized)
+				response.WriteError(w, http.StatusUnauthorized, "missing authorization header")
 				return
 			}
 
 			// Expect "Bearer <token>"
 			parts := strings.SplitN(authHeader, " ", 2)
 			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-				http.Error(w, `{"success":false,"error":"invalid authorization header format"}`, http.StatusUnauthorized)
+				response.WriteError(w, http.StatusUnauthorized, "invalid authorization header format")
 				return
 			}
 
-			tokenString := parts[1]
-			claims, err := jwtManager.ValidateToken(tokenString)
+			identity, err := authService.Authenticate(parts[1])
+			if errors.Is(err, auth.ErrInvalidSession) {
+				response.WriteError(w, http.StatusUnauthorized, "invalid or expired token")
+				return
+			}
 			if err != nil {
-				http.Error(w, `{"success":false,"error":"invalid or expired token"}`, http.StatusUnauthorized)
+				log.Printf("[Auth] %v", err)
+				response.WriteError(w, http.StatusInternalServerError, "failed to verify session")
 				return
 			}
 
 			// Store user info in context
-			ctx := context.WithValue(r.Context(), UserIDKey, claims.UserID)
-			ctx = context.WithValue(ctx, UsernameKey, claims.Username)
-			ctx = context.WithValue(ctx, RoleKey, claims.Role)
+			ctx := context.WithValue(r.Context(), UserIDKey, identity.UserID)
+			ctx = context.WithValue(ctx, UsernameKey, identity.Username)
+			ctx = context.WithValue(ctx, RoleKey, string(identity.Role))
+			ctx = context.WithValue(ctx, SessionIDKey, identity.SessionID)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -57,9 +67,8 @@ func AuthMiddleware(jwtManager *auth.JWTManager) func(http.Handler) http.Handler
 // AdminMiddleware ensures the authenticated user has admin role.
 func AdminMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		role, ok := r.Context().Value(RoleKey).(string)
-		if !ok || role != "admin" {
-			http.Error(w, `{"success":false,"error":"admin access required"}`, http.StatusForbidden)
+		if GetRole(r) != "admin" {
+			response.WriteError(w, http.StatusForbidden, "admin access required")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -96,6 +105,14 @@ func GetUsername(r *http.Request) string {
 func GetRole(r *http.Request) string {
 	if role, ok := r.Context().Value(RoleKey).(string); ok {
 		return role
+	}
+	return ""
+}
+
+// GetSessionID extracts the caller's session ID from the request context.
+func GetSessionID(r *http.Request) string {
+	if id, ok := r.Context().Value(SessionIDKey).(string); ok {
+		return id
 	}
 	return ""
 }

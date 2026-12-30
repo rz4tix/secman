@@ -1,10 +1,16 @@
+// Command secman runs the SecMan API server and scan worker.
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,122 +22,89 @@ import (
 	"github.com/rz4tix/secman/internal/scanner"
 )
 
-func main() {
-	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
-	log.Println("=== SecMan Security Scanner ===")
+const scanPollInterval = 5 * time.Second
 
-	// Load configuration
+func main() {
+	if err := run(); err != nil {
+		log.Fatalf("secman: %v", err)
+	}
+}
+
+func run() error {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		return err
 	}
-	log.Printf("Configuration loaded (DB: %s, API: %s)", cfg.DB.Type, cfg.ListenAddr())
 
-	// Ensure storage directories exist
-	for _, dir := range []string{cfg.Storage.TempDir, cfg.Storage.ArchiveDir} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			log.Fatalf("Failed to create directory %s: %v", dir, err)
+	if cfg.DB.Type == "sqlite" {
+		file, _, _ := strings.Cut(strings.TrimPrefix(cfg.DB.DSN, "file:"), "?")
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			return fmt.Errorf("create database directory: %w", err)
 		}
 	}
-
-	// Connect to database
 	db, err := database.New(&cfg.DB)
 	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
+		return err
 	}
 	defer db.Close()
-	log.Printf("Database connected (%s)", cfg.DB.Type)
 
-	// Run migrations
+	if db.Secrets, err = database.NewSecretBox(cfg.Security.SecretsKey); err != nil {
+		return err
+	}
 	if err := db.RunMigrations(); err != nil {
-		log.Fatalf("Failed to run migrations: %v", err)
+		return err
+	}
+	if err := db.EncryptStoredSecrets(); err != nil {
+		return fmt.Errorf("encrypt stored credentials: %w", err)
 	}
 
-	// Initialize auth service
 	authService := auth.NewService(db, &cfg.Auth)
-
-	// Create default admin user
 	if err := authService.CreateDefaultAdmin(); err != nil {
-		log.Printf("Warning: Failed to create default admin: %v", err)
-	} else {
-		log.Printf("Default admin user '%s' ready", cfg.Auth.DefaultUser)
+		return err
+	}
+	if err := authService.WarnPublishedPassword(); err != nil {
+		return err
 	}
 
-	// Create JWT manager for middleware
-	jwtManager := auth.NewJWTManager(
-		cfg.Auth.JWTSecret,
-		cfg.Auth.AccessTokenTTL,
-		cfg.Auth.RefreshTokenTTL,
-	)
+	gitlab.SetAllowLoopback(cfg.Security.AllowLoopbackGitLab)
 
-	// Initialize GitLab client from database (configured via Settings → GitLab Connections UI)
-	gitlabClient, err := gitlab.NewClientFromDB(db)
-	if err != nil {
-		log.Printf("No GitLab connection configured — add one via Settings → GitLab Connections")
-		gitlabClient = nil
-	} else {
-		log.Printf("GitLab client configured from database connection")
+	repoScanner := scanner.New(db, nil, cfg.Scan.Timeout)
+	repoScanner.SetMaxRepoSize(cfg.Scan.MaxRepoSize)
+	if cfg.Scan.OSVEnabled {
+		repoScanner.EnableOSV()
 	}
+	worker := scanner.NewWorker(db, repoScanner)
+	worker.Start(scanPollInterval)
+	defer worker.Stop()
 
-	// Test GitLab connection (non-fatal) if we have a client
-	if gitlabClient != nil {
-		if err := gitlabClient.TestConnection(); err != nil {
-			log.Printf("Warning: GitLab connection test failed: %v", err)
-			log.Printf("Will retry when syncing projects")
-		} else {
-			log.Printf("GitLab connection successful")
-		}
-	}
-
-	// Initialize scanner
-	scanTimeout := cfg.Scan.Timeout
-	if scanTimeout <= 0 {
-		scanTimeout = 5 * time.Minute
-	}
-	scanEngine := scanner.New(db, gitlabClient, scanTimeout)
-	log.Printf("Scanner initialized (timeout: %v)", scanTimeout)
-
-	// Initialize external source scanner
-	extSourceScanner := scanner.NewExternalSourceScanner(db, gitlabClient)
-	scanner.SeedDefaultAllowlist(db) // Seed default allowlist entries
-	log.Printf("External source scanner initialized")
-
-	// Initialize and start background scan worker
-	scanWorker := scanner.NewWorker(db, scanEngine)
-	scanWorker.SetExternalSourceScanner(extSourceScanner) // Set external source scanner on worker
-	scanWorker.Start(15 * time.Second) // Poll for pending jobs every 15 seconds
-	log.Println("Scan worker started (poll interval: 15s)")
-
-	// Create HTTP router
-	frontendURL := os.Getenv("FRONTEND_URL")
-	if frontendURL == "" {
-		frontendURL = "http://localhost:3000"
-	}
-	router := api.NewRouter(db, authService, jwtManager, scanWorker, frontendURL)
-
-	// Create HTTP server
 	server := &http.Server{
-		Addr:    cfg.ListenAddr(),
-		Handler: router,
+		Addr:              cfg.ListenAddr(),
+		Handler:           api.NewRouter(db, authService, cfg),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		// Project sync and LLM summaries answer only when their work is done.
+		WriteTimeout: 10 * time.Minute,
+		IdleTimeout:  2 * time.Minute,
 	}
 
-	// Graceful shutdown
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	failed := make(chan error, 1)
 	go func() {
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-		sig := <-sigChan
-		log.Printf("Received signal %v, shutting down...", sig)
-		scanWorker.Stop()
-		server.Close()
+		log.Printf("secman listening on %s", server.Addr)
+		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			failed <- err
+		}
 	}()
 
-	log.Printf("API server starting on %s", cfg.ListenAddr())
-	log.Printf("Dashboard URL: http://localhost:3000")
-	log.Printf("Default credentials: %s / %s", cfg.Auth.DefaultUser, cfg.Auth.DefaultPassword)
-
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("Server error: %v", err)
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
 	}
 
-	log.Println("Server stopped")
+	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return server.Shutdown(shutdown)
 }

@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, type ReactNode } from 'react';
-import api from '../api/client';
+import api, { fromApplication, refreshSession, setAccessToken } from '../api/client';
 
 interface User {
   id: number;
@@ -13,7 +13,6 @@ interface AuthContextType {
   user: User | null;
   loading: boolean;
   login: (username: string, password: string) => Promise<void>;
-  register: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   setUser: (user: User | null) => void;
 }
@@ -24,48 +23,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // On mount, try to restore session from stored token
+  // On mount, try to restore the session from the refresh cookie
   useEffect(() => {
-    const token = localStorage.getItem('access_token');
-    if (token) {
-      api.get('/auth/me')
-        .then(({ data }) => setUser(data.data))
-        .catch(() => {
-          localStorage.removeItem('access_token');
-          localStorage.removeItem('refresh_token');
-        })
-        .finally(() => setLoading(false));
-    } else {
-      setLoading(false);
-    }
+    refreshSession()
+      .then(() => api.get('/auth/me'))
+      .then(({ data }) => setUser(data.data))
+      .catch(() => {}) // not signed in
+      .finally(() => setLoading(false));
   }, []);
 
   const login = async (username: string, password: string) => {
     const { data } = await api.post('/auth/login', { username, password });
-    const d = data.data;
-    localStorage.setItem('access_token', d.access_token);
-    localStorage.setItem('refresh_token', d.refresh_token);
-    setUser(d.user);
+    setAccessToken(data.data.access_token);
+    setUser(data.data.user);
   };
 
-  const register = async (username: string, password: string) => {
-    await api.post('/auth/register', { username, password });
-    // After register, auto-login
-    await login(username, password);
-  };
-
+  // Throws if the server could not be reached: the session is then still open.
   const logout = async () => {
-    const refreshToken = localStorage.getItem('refresh_token');
-    try {
-      await api.post('/auth/logout', { refresh_token: refreshToken });
-    } catch { /* ignore */ }
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refresh_token');
+    await api.post('/auth/logout', null, fromApplication);
+    setAccessToken(null);
     setUser(null);
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, setUser }}>
+    <AuthContext.Provider value={{ user, loading, login, logout, setUser }}>
       {children}
     </AuthContext.Provider>
   );

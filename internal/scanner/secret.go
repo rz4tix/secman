@@ -1,18 +1,24 @@
 package scanner
 
 import (
+	"bytes"
 	"fmt"
+	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/rz4tix/secman/internal/models"
+	"github.com/rz4tix/secman/internal/redact"
 )
 
-// secretPatterns defines regex patterns to detect secrets in code.
+// secretPattern defines a regex that detects a secret. When the pattern has a
+// capture group, group 1 is the secret itself; otherwise the whole match is.
 type secretPattern struct {
-	Name    string
-	Pattern *regexp.Regexp
-	Severity models.Severity
+	Name       string
+	Pattern    *regexp.Regexp
+	Severity   models.Severity
+	ConfigOnly bool // applies only to key=value configuration files
 }
 
 var secretPatterns = []secretPattern{
@@ -23,22 +29,22 @@ var secretPatterns = []secretPattern{
 	},
 	{
 		Name:     "AWS Secret Key",
-		Pattern:  regexp.MustCompile(`(?i)(aws_secret_access_key|aws_secret_key)\s*[:=]\s*['"][A-Za-z0-9\/+=]{40}['"]`),
+		Pattern:  regexp.MustCompile(`(?i)(?:aws_secret_access_key|aws_secret_key)\s*[:=]\s*['"]([A-Za-z0-9\/+=]{40})['"]`),
 		Severity: models.SeverityCritical,
 	},
 	{
 		Name:     "Private SSH Key",
-		Pattern:  regexp.MustCompile(`-----BEGIN\s*(RSA|DSA|EC|OPENSSH|PGP)\s*PRIVATE\s*KEY-----`),
+		Pattern:  regexp.MustCompile(`-----BEGIN[ A-Z0-9]*PRIVATE\s*KEY(?:\s+BLOCK)?-----`),
 		Severity: models.SeverityCritical,
 	},
 	{
 		Name:     "GitHub Token",
-		Pattern:  regexp.MustCompile(`(?i)(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}`),
+		Pattern:  regexp.MustCompile(`(?i)(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{50,})`),
 		Severity: models.SeverityHigh,
 	},
 	{
 		Name:     "GitLab Token",
-		Pattern:  regexp.MustCompile(`(?i)(glpat-|glptt-)[A-Za-z0-9\-_]{20,}`),
+		Pattern:  regexp.MustCompile(`(?i)(?:glpat-|glptt-)[A-Za-z0-9\-_]{20,}`),
 		Severity: models.SeverityHigh,
 	},
 	{
@@ -48,12 +54,12 @@ var secretPatterns = []secretPattern{
 	},
 	{
 		Name:     "Generic API Key",
-		Pattern:  regexp.MustCompile(`(?i)(api[_-]?key|apikey)\s*[:=]\s*['"][A-Za-z0-9_\-]{16,}['"]`),
+		Pattern:  regexp.MustCompile(`(?i)(?:api[_-]?key|apikey)\s*[:=]\s*['"]([A-Za-z0-9_\-]{16,})['"]`),
 		Severity: models.SeverityMedium,
 	},
 	{
 		Name:     "Password",
-		Pattern:  regexp.MustCompile(`(?i)(password|passwd|pwd)\s*[:=]\s*['"][^'"]{6,}['"]`),
+		Pattern:  regexp.MustCompile(`(?i)(?:password|passwd|pwd)\s*[:=]\s*['"]([^'"]{6,})['"]`),
 		Severity: models.SeverityHigh,
 	},
 	{
@@ -68,17 +74,17 @@ var secretPatterns = []secretPattern{
 	},
 	{
 		Name:     "Authorization Header",
-		Pattern:  regexp.MustCompile(`(?i)Authorization:\s*(Basic|Bearer)\s+[A-Za-z0-9_\-\.=]{10,}`),
+		Pattern:  regexp.MustCompile(`(?i)Authorization:\s*(?:Basic|Bearer)\s+([A-Za-z0-9_\-\.=+\/]{10,})`),
 		Severity: models.SeverityHigh,
 	},
 	{
 		Name:     "Connection String",
-		Pattern:  regexp.MustCompile(`(?i)(mongodb|postgresql|mysql|redis)://[^\s]+:[^\s]+@[^\s]+`),
+		Pattern:  regexp.MustCompile(`(?i)\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|rediss|amqps?|https?|git)://[^\s'"/:@]*:([^\s'"/]+)@[^\s'"]+`),
 		Severity: models.SeverityHigh,
 	},
 	{
 		Name:     "Heroku API Key",
-		Pattern:  regexp.MustCompile(`(?i)heroku[a-z_]*key\s*[:=]\s*['"][A-Za-z0-9\-]{20,}['"]`),
+		Pattern:  regexp.MustCompile(`(?i)heroku[a-z_]*key\s*[:=]\s*['"]([A-Za-z0-9\-]{20,})['"]`),
 		Severity: models.SeverityHigh,
 	},
 	{
@@ -88,107 +94,127 @@ var secretPatterns = []secretPattern{
 	},
 	{
 		Name:     "Generic Secret",
-		Pattern:  regexp.MustCompile(`(?i)(secret|token|key|pass|credential)\s*[:=]\s*['"][A-Za-z0-9_\-\.\/+=]{20,}['"]`),
+		Pattern:  regexp.MustCompile(`(?i)(?:secret|token|key|pass|credential)\s*[:=]\s*['"]([A-Za-z0-9_\-\.\/+=]{20,})['"]`),
 		Severity: models.SeverityMedium,
+	},
+	{
+		Name:       "Unquoted Secret",
+		Pattern:    regexp.MustCompile(`(?i)^\s*(?:export\s+)?[A-Z0-9_.\-]*(?:password|passwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key)[A-Z0-9_.\-]*\s*=\s*([^\s'"#;]{8,})`),
+		Severity:   models.SeverityMedium,
+		ConfigOnly: true,
 	},
 }
 
-// commonFileExtensions lists file extensions to scan for secrets.
-var secretFileExtensions = []string{".go", ".js", ".ts", ".py", ".rb", ".java", ".php", ".yml", ".yaml", ".json", ".env", ".sh", ".bash", ".zsh", ".config", ".ini", ".cfg", ".conf", ".tf", ".rs", ".cs", ".swift", ".kt", ".gradle", ".properties"}
+// secretFileExtensions lists file extensions to scan for secrets.
+var secretFileExtensions = map[string]bool{
+	".go": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true, ".ts": true, ".tsx": true,
+	".py": true, ".rb": true, ".java": true, ".scala": true, ".kt": true, ".php": true, ".cs": true,
+	".swift": true, ".rs": true, ".c": true, ".cpp": true, ".h": true,
+	".yml": true, ".yaml": true, ".json": true, ".toml": true, ".xml": true, ".env": true,
+	".sh": true, ".bash": true, ".zsh": true, ".ps1": true, ".sql": true,
+	".config": true, ".ini": true, ".cfg": true, ".conf": true, ".properties": true,
+	".tf": true, ".tfvars": true, ".gradle": true, ".pem": true, ".key": true, ".ppk": true,
+}
 
 // commonSecretFiles lists filenames likely to contain secrets.
-var commonSecretFiles = []string{".env", ".env.example", ".env.prod", ".env.dev", "credentials.json", "service-account.json", "id_rsa", "id_rsa.pub", ".netrc", ".npmrc", ".dockercfg", ".dockerconfigjson"}
+var commonSecretFiles = map[string]bool{
+	"credentials.json": true, "service-account.json": true,
+	"id_rsa": true, "id_dsa": true, "id_ecdsa": true, "id_ed25519": true, "id_rsa.pub": true,
+	".netrc": true, ".npmrc": true, ".pypirc": true, ".htpasswd": true, ".git-credentials": true,
+	".dockercfg": true, ".dockerconfigjson": true, "dockerfile": true, "jenkinsfile": true,
+}
 
-// scanForSecrets scans a file for potential secrets.
-func (s *Scanner) scanForSecrets(projectID int64, gitlabProjectID int, fileName, filePath, branch string) []models.Finding {
-	// Check if file type should be scanned
-	if !s.shouldScanFile(fileName) {
-		return nil
+// shouldScanForSecrets reports whether a file, given by its base name, is
+// checked for secrets.
+func shouldScanForSecrets(name string) bool {
+	lower := strings.ToLower(name)
+	// .env, .env.local, .env.production, .envrc and so on
+	if strings.HasPrefix(lower, ".env") {
+		return true
 	}
+	return commonSecretFiles[lower] || secretFileExtensions[path.Ext(lower)]
+}
 
-	client, err := s.getClient(s.fallback)
-	if err != nil {
-		return nil
+func isConfigFile(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, ".env") {
+		return true
 	}
-
-	content, err := client.GetFileRawContent(gitlabProjectID, filePath, branch)
-	if err != nil {
-		return nil
+	switch path.Ext(lower) {
+	case ".env", ".properties", ".ini", ".cfg", ".conf", ".toml":
+		return true
 	}
+	return false
+}
 
-	var findings []models.Finding
-	lines := strings.Split(string(content), "\n")
+var placeholderMarkers = []string{"your-", "your_", "xxxx", "***", "example", "sample", "changeme", "change-me", "placeholder"}
 
-	for lineNum, line := range lines {
+// A value that only names a variable, such as ${DB_PASSWORD} or %TOKEN%.
+var variableReference = regexp.MustCompile(`^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%|\{\{.*\}\}|<.*>|\$\(.*\))$`)
+
+// Settings such as TOKEN_TTL=604800 or SECRET_PATH=/run/secrets/db.
+var notASecret = regexp.MustCompile(`^(?:\d+[smhd]?|true|false|\.?\.?/.*|.*://.*)$`)
+
+// isPlaceholder reports whether a matched value is clearly not a real secret.
+// Only the value is examined, so text elsewhere on the line cannot hide it.
+func isPlaceholder(value string) bool {
+	lower := strings.ToLower(value)
+	for _, marker := range placeholderMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return variableReference.MatchString(value)
+}
+
+// A file that would produce more findings than this is noise or an attempt to
+// flood the database.
+const maxFindingsPerFile = 100
+
+// findSecrets returns a finding for each secret in a file. The secret itself is
+// not included: the description holds a mask, and fingerprint identifies it.
+// truncated reports that the file holds more than maxFindingsPerFile of them.
+func findSecrets(filePath string, content []byte, fingerprint func(...string) string) (findings []models.Finding, truncated bool) {
+	if bytes.IndexByte(content[:min(len(content), 8000)], 0) >= 0 {
+		return nil, false // binary file
+	}
+	configFile := isConfigFile(path.Base(filePath))
+
+	occurrences := map[string]int{}
+	for lineNum, line := range strings.Split(string(content), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		for _, pattern := range secretPatterns {
-			matches := pattern.Pattern.FindAllString(line, -1)
-			for _, match := range matches {
-				// Skip false positives: test files, example values
-				if s.isFalsePositive(line, match) {
+			if pattern.ConfigOnly && !configFile {
+				continue
+			}
+			for _, match := range pattern.Pattern.FindAllStringSubmatch(line, -1) {
+				value := match[0]
+				if len(match) > 1 {
+					value = match[1]
+				}
+				if isPlaceholder(value) || (pattern.ConfigOnly && notASecret.MatchString(value)) {
 					continue
 				}
+				if len(findings) >= maxFindingsPerFile {
+					return findings, true
+				}
+				key := pattern.Name + "\x00" + value
+				occurrences[key]++
 				findings = append(findings, models.Finding{
-					Type:     "hardcoded_secret",
+					Type:     findingSecret,
 					Severity: pattern.Severity,
 					Title:    fmt.Sprintf("Hardcoded %s", pattern.Name),
-					Description: fmt.Sprintf("Found potential %s in %s at line %d: '%s'",
-						pattern.Name, filePath, lineNum+1, s.truncateSecret(match)),
+					Description: fmt.Sprintf("Found potential %s in %s at line %d (value: %s)",
+						pattern.Name, filePath, lineNum+1, redact.Mask(value)),
 					FilePath:   filePath,
 					LineNumber: lineNum + 1,
 					Status:     models.FindingStatusOpen,
+					Fingerprint: fingerprint(findingSecret, pattern.Name, filePath, value,
+						strconv.Itoa(occurrences[key])),
 				})
 			}
 		}
 	}
 
-	return findings
-}
-
-// shouldScanFile checks if a file should be scanned for secrets.
-func (s *Scanner) shouldScanFile(fileName string) bool {
-	// Always scan common secret files
-	for _, name := range commonSecretFiles {
-		if strings.EqualFold(fileName, name) {
-			return true
-		}
-	}
-
-	// Check extension
-	ext := ""
-	if idx := strings.LastIndex(fileName, "."); idx >= 0 {
-		ext = strings.ToLower(fileName[idx:])
-	}
-	for _, allowed := range secretFileExtensions {
-		if ext == allowed {
-			return true
-		}
-	}
-
-	return false
-}
-
-// isFalsePositive checks if a match is likely a false positive.
-func (s *Scanner) isFalsePositive(line, match string) bool {
-	lower := strings.ToLower(line)
-	// Skip test files examples
-	if strings.Contains(lower, "example") || strings.Contains(lower, "sample") {
-		return true
-	}
-	// Skip placeholder values
-	if strings.Contains(match, "your-") || strings.Contains(match, "xxxx") || strings.Contains(match, "***") {
-		return true
-	}
-	// Skip if it's just a variable name reference, not an actual value
-	if strings.HasPrefix(match, "$") || strings.HasPrefix(match, "%") {
-		return true
-	}
-	return false
-}
-
-// truncateSecret truncates a secret for display purposes.
-func (s *Scanner) truncateSecret(secret string) string {
-	if len(secret) <= 20 {
-		return secret
-	}
-	return secret[:10] + "..." + secret[len(secret)-10:]
+	return findings, false
 }

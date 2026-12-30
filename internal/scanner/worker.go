@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"log"
+	"runtime/debug"
 	"time"
 
 	"github.com/rz4tix/secman/internal/database"
@@ -44,6 +45,7 @@ func (w *Worker) SetExternalSourceScanner(ext *ExternalSourceScanner) {
 // Start begins the worker loop that polls for pending scan jobs.
 func (w *Worker) Start(interval time.Duration) {
 	log.Printf("[Worker] Starting scan worker (poll interval: %v)", interval)
+	w.failInterruptedJobs()
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -68,6 +70,24 @@ func (w *Worker) Stop() {
 	close(w.quit)
 }
 
+// failInterruptedJobs closes jobs left "scanning" by a process that stopped.
+// They would otherwise block new scans of the project.
+func (w *Worker) failInterruptedJobs() {
+	now := time.Now()
+	_, err := w.db.Exec(w.db.Rebind(
+		`UPDATE repositories SET scan_status = 'failed', updated_at = ?
+		 WHERE project_id IN (SELECT project_id FROM scan_jobs WHERE status = 'scanning')`), now)
+	if err != nil {
+		log.Printf("[Worker] Error resetting interrupted repositories: %v", err)
+	}
+	_, err = w.db.Exec(w.db.Rebind(
+		`UPDATE scan_jobs SET status = 'failed', completed_at = ?, error_message = 'Interrupted by a server restart'
+		 WHERE status = 'scanning'`), now)
+	if err != nil {
+		log.Printf("[Worker] Error resetting interrupted jobs: %v", err)
+	}
+}
+
 // processPendingJobs checks for pending scan jobs and processes them.
 func (w *Worker) processPendingJobs() {
 	jobs, err := w.fetchPendingJobs()
@@ -86,9 +106,7 @@ func (w *Worker) processPendingJobs() {
 		log.Printf("[Worker] Processing scan job %d (project %d)", job.ID, job.ProjectID)
 
 		// Check if cancelled before starting
-		var jobStatus string
-		err := w.db.QueryRow("SELECT status FROM scan_jobs WHERE id = $1", job.ID).Scan(&jobStatus)
-		if err == nil && jobStatus == "cancelled" {
+		if w.scanner.isJobCancelled(job.ID) {
 			log.Printf("[Worker] Job %d was cancelled before processing — skipping", job.ID)
 			continue
 		}
@@ -100,10 +118,10 @@ func (w *Worker) processPendingJobs() {
 // fetchPendingJobs retrieves pending scan jobs from the database.
 func (w *Worker) fetchPendingJobs() ([]ScanJob, error) {
 	rows, err := w.db.Query(
-		`SELECT id, project_id, status, created_at, COALESCE(branch, ''), COALESCE(scan_type, 'standard') 
-		 FROM scan_jobs 
-		 WHERE status = 'pending' 
-		 ORDER BY created_at ASC 
+		`SELECT id, project_id, status, created_at, COALESCE(branch, '')
+		 FROM scan_jobs
+		 WHERE status = 'pending'
+		 ORDER BY created_at ASC
 		 LIMIT 10`)
 	if err != nil {
 		return nil, err
@@ -122,18 +140,26 @@ func (w *Worker) fetchPendingJobs() ([]ScanJob, error) {
 	return jobs, rows.Err()
 }
 
-// processJob processes a single scan job.
+// processJob processes a single scan job. A panic fails that job only; without
+// this it would stop the whole server.
 func (w *Worker) processJob(job ScanJob) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("[Worker] Scan job %d crashed: %v\n%s", job.ID, p, debug.Stack())
+			w.scanner.finish(job.ProjectID, job.ID, "failed", "Internal error while scanning, see the server log")
+		}
+	}()
+
 	// Get project info from the database
 	var gitlabID int
 	var defaultBranch string
-	err := w.db.QueryRow(
+	err := w.db.QueryRow(w.db.Rebind(
 		`SELECT p.gitlab_id, COALESCE(p.default_branch, 'main')
 		 FROM gitlab_projects p
-		 WHERE p.id = $1`, job.ProjectID).Scan(&gitlabID, &defaultBranch)
+		 WHERE p.id = ?`), job.ProjectID).Scan(&gitlabID, &defaultBranch)
 	if err != nil {
 		log.Printf("[Worker] Error fetching project %d: %v", job.ProjectID, err)
-		w.scanner.updateJobStatus(job.ID, "failed", nil, "Project not found: "+err.Error())
+		w.scanner.finish(job.ProjectID, job.ID, "failed", "Project not found")
 		return
 	}
 
@@ -141,13 +167,17 @@ func (w *Worker) processJob(job ScanJob) {
 	branch := job.Branch
 	if branch == "" {
 		branch = defaultBranch
+		_, err := w.db.Exec(w.db.Rebind("UPDATE scan_jobs SET branch = ? WHERE id = ?"), branch, job.ID)
+		if err != nil {
+			log.Printf("[Worker] Error recording branch of job %d: %v", job.ID, err)
+		}
 	}
 
 	// Ensure repository record exists
 	w.ensureRepository(job.ProjectID)
 
 	// Quick check if the repository has any files — skip empty repos
-	client, clientErr := w.scanner.getClient(nil)
+	client, clientErr := w.scanner.getClient(w.scanner.fallback)
 	if clientErr == nil && client != nil {
 		tree, treeErr := client.GetRepositoryTree(gitlabID, "", branch)
 		if treeErr != nil {
@@ -155,38 +185,15 @@ func (w *Worker) processJob(job ScanJob) {
 			// Fall through and let ScanProject handle the error
 		} else if len(tree) == 0 {
 			log.Printf("[Worker] Skipping scan for project %d (branch: %s) — no files found", job.ProjectID, branch)
-			w.scanner.updateJobStatus(job.ID, "skipped", nil, "No source files found in this repository branch")
+			w.scanner.finish(job.ProjectID, job.ID, "skipped", "No source files found in this repository branch")
 			return
 		}
 	}
 
 	// Run the scan
-	if job.ScanType == "external_source" {
-		if w.extSourceScanner == nil {
-			log.Printf("[Worker] External source scanner not initialized for job %d", job.ID)
-			w.scanner.updateJobStatus(job.ID, "failed", nil, "External source scanner not initialized")
-			return
-		}
-		w.processExternalSourceJob(job, gitlabID, branch)
-	} else {
-		_, err = w.scanner.ScanProject(job.ProjectID, job.ID, gitlabID, branch)
-		if err != nil {
-			log.Printf("[Worker] Scan failed for project %d (branch: %s): %v", job.ProjectID, branch, err)
-		}
-	}
-}
-
-// processExternalSourceJob handles an external source scan job.
-func (w *Worker) processExternalSourceJob(job ScanJob, gitlabID int, branch string) {
-	w.scanner.updateJobStatus(job.ID, "scanning", nil, "")
-	log.Printf("[Worker] Starting external source scan for project %d (branch: %s)", job.ProjectID, branch)
-
-	// Run the external source scan
-	findings, err := w.extSourceScanner.ScanExternalSources(job.ProjectID, job.ID, gitlabID, branch)
-	if err != nil {
-		log.Printf("[Worker] External source scan failed for project %d: %v", job.ProjectID, err)
-		w.scanner.updateJobStatus(job.ID, "failed", nil, err.Error())
-		return
+	if _, err := w.scanner.ScanProject(job.ProjectID, job.ID, gitlabID, branch); err != nil {
+		log.Printf("[Worker] Scan failed for project %d (branch: %s): %v", job.ProjectID, branch, err)
+		// Job status already set to failed by ScanProject
 	}
 
 	log.Printf("[Worker] External source scan completed for project %d: %d findings", job.ProjectID, len(findings))
@@ -196,10 +203,10 @@ func (w *Worker) processExternalSourceJob(job ScanJob, gitlabID int, branch stri
 
 // ensureRepository ensures a repository record exists for the project.
 func (w *Worker) ensureRepository(projectID int64) {
-	_, err := w.db.Exec(
+	_, err := w.db.Exec(w.db.Rebind(
 		`INSERT INTO repositories (project_id, scan_status)
-		 VALUES ($1, 'pending')
-		 ON CONFLICT (project_id) DO NOTHING`, projectID)
+		 VALUES (?, 'pending')
+		 ON CONFLICT (project_id) DO NOTHING`), projectID)
 	if err != nil {
 		log.Printf("[Worker] Error ensuring repository for project %d: %v", projectID, err)
 	}

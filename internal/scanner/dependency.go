@@ -1,10 +1,8 @@
 package scanner
 
 import (
-"bufio"
 "encoding/json"
 "fmt"
-"log"
 "path/filepath"
 "strings"
 
@@ -105,9 +103,8 @@ return findings
 // scanRequirements parses pip requirements.txt.
 func (ds *DependencyScanner) scanRequirements(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
 continue
 }
@@ -125,9 +122,8 @@ return findings
 // scanGoMod parses go.mod for dependencies.
 func (ds *DependencyScanner) scanGoMod(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if strings.HasPrefix(line, "require (") || strings.HasPrefix(line, "require ") {
 continue
 }
@@ -147,9 +143,8 @@ return findings
 // scanGemfile parses Gemfile for dependencies.
 func (ds *DependencyScanner) scanGemfile(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if strings.HasPrefix(line, "gem ") {
 parts := strings.Split(line, ",")
 if len(parts) >= 1 {
@@ -203,9 +198,8 @@ return findings
 // scanGradle parses build.gradle for dependencies.
 func (ds *DependencyScanner) scanGradle(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 // Match lines like: implementation 'group:name:version' or compile 'name:version'
 if strings.Contains(line, "implementation ") || strings.Contains(line, "api ") ||
 strings.Contains(line, "compile ") || strings.Contains(line, "runtime ") {
@@ -227,10 +221,9 @@ return findings
 // scanCargo parses Cargo.toml for dependencies.
 func (ds *DependencyScanner) scanCargo(projectID, scanJobID int64, filePath string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
 var inDeps bool
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if strings.HasPrefix(line, "[dependencies]") {
 inDeps = true
 continue
@@ -306,9 +299,8 @@ return findings
 // scanGeneric performs basic line-level scanning for unknown formats.
 func (ds *DependencyScanner) scanGeneric(projectID, scanJobID int64, filePath, ecosystem string, content []byte) []models.DependencyFinding {
 var findings []models.DependencyFinding
-scanner := bufio.NewScanner(strings.NewReader(string(content)))
-for scanner.Scan() {
-line := strings.TrimSpace(scanner.Text())
+for _, line := range splitLines(content) {
+line = strings.TrimSpace(line)
 if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 continue
 }
@@ -490,8 +482,11 @@ rest = strings.TrimPrefix(line, "import ")
 if rest != line {
 parts := strings.Split(rest, ",")
 for _, p := range parts {
-pkgName := strings.Fields(strings.TrimSpace(p))[0]
-pkgName = strings.Split(pkgName, ".")[0]
+fields := strings.Fields(p)
+if len(fields) == 0 {
+continue
+}
+pkgName := strings.Split(fields[0], ".")[0]
 if pkgName != "" {
 f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
 for i := range f {
@@ -1053,40 +1048,4 @@ return models.DependencyRiskLow
 default:
 return models.DependencyRiskMedium
 }
-}
-
-// InsertDependencyFindings saves dependency findings to the database.
-func (ds *DependencyScanner) InsertDependencyFindings(findings []models.DependencyFinding) error {
-if len(findings) == 0 {
-return nil
-}
-for _, f := range findings {
-var err error
-if ds.db.Type == "postgres" {
-_, err = ds.db.Exec(
-`INSERT INTO dependency_findings 
-(project_id, scan_job_id, file_path, line_number, dependency_name, dependency_type, 
- version_specified, risk_level, risk_reason, is_malicious, known_malicious_match)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-ON CONFLICT DO NOTHING`,
-f.ProjectID, f.ScanJobID, f.FilePath, f.LineNumber, f.DependencyName,
-f.DependencyType, f.VersionSpecified, f.RiskLevel, f.RiskReason,
-f.IsMalicious, f.KnownMaliciousMatch,
-)
-} else {
-_, err = ds.db.Exec(
-`INSERT OR IGNORE INTO dependency_findings 
-(project_id, scan_job_id, file_path, line_number, dependency_name, dependency_type,
- version_specified, risk_level, risk_reason, is_malicious, known_malicious_match)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-f.ProjectID, f.ScanJobID, f.FilePath, f.LineNumber, f.DependencyName,
-f.DependencyType, f.VersionSpecified, f.RiskLevel, f.RiskReason,
-f.IsMalicious, f.KnownMaliciousMatch,
-)
-}
-if err != nil {
-log.Printf("[DependencyScanner] Error inserting dependency finding: %v", err)
-}
-}
-return nil
 }

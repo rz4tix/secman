@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import api from '../api/client';
 import { useToast } from '../components/Toast';
+import ProjectAccessModal from '../components/ProjectAccessModal';
 
 interface User {
   id: number;
@@ -22,6 +23,7 @@ export default function AdminUsers() {
   const [resetUser, setResetUser] = useState<User | null>(null);
   const [resetPassword, setResetPassword] = useState('');
   const [resetting, setResetting] = useState(false);
+  const [accessUser, setAccessUser] = useState<User | null>(null);
   const { addToast } = useToast();
 
   const load = () => {
@@ -141,6 +143,9 @@ export default function AdminUsers() {
                   <td>{new Date(u.created_at).toLocaleDateString()}</td>
                   <td className="cell-actions">
                     <button className="btn-sm btn-edit" onClick={() => openEdit(u)}>Edit</button>
+                    {u.role !== 'admin' && (
+                      <button className="btn-sm btn-secondary" onClick={() => setAccessUser(u)}>Projects</button>
+                    )}
                     <button className="btn-sm btn-secondary" onClick={() => { setResetUser(u); setResetPassword(''); }}>Reset Password</button>
                     <button className="btn-sm btn-delete" onClick={() => handleDelete(u)}>Delete</button>
                   </td>
@@ -183,6 +188,8 @@ export default function AdminUsers() {
           </div>
         </div>
       )}
+
+      {accessUser && <ProjectAccessModal user={accessUser} onClose={() => setAccessUser(null)} />}
 
       {resetUser && (
         <div className="modal-overlay" onClick={() => setResetUser(null)}>

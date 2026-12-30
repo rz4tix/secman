@@ -39,8 +39,8 @@ export default function Profile() {
       addToast('Fill in all password fields', 'error');
       return;
     }
-    if (newPassword.length < 6) {
-      addToast('New password must be at least 6 characters', 'error');
+    if (newPassword.length < 8) {
+      addToast('New password must be at least 8 characters', 'error');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -112,7 +112,7 @@ export default function Profile() {
           </div>
           <div className="field">
             <label>New Password</label>
-            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 6 chars)" />
+            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 8 chars)" />
           </div>
           <div className="field">
             <label>Confirm New Password</label>

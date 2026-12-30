@@ -13,10 +13,12 @@ import Profile from './pages/Profile';
 import AdminUsers from './pages/AdminUsers';
 import './index.css';
 
-function ProtectedRoute({ children }: { children: React.ReactNode }) {
+// The server enforces roles; adminOnly keeps others off pages that cannot load.
+function ProtectedRoute({ children, adminOnly }: { children: React.ReactNode; adminOnly?: boolean }) {
   const { user, loading } = useAuth();
   if (loading) return <div className="page-loading"><div className="spinner" /><p>Loading...</p></div>;
   if (!user) return <Navigate to="/login" replace />;
+  if (adminOnly && user.role !== 'admin') return <Navigate to="/dashboard" replace />;
   return <Layout>{children}</Layout>;
 }
 
@@ -32,13 +34,13 @@ function AppRoutes() {
     <Routes>
       <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
       <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
-      <Route path="/gitlab-connections" element={<ProtectedRoute><GitLabConnections /></ProtectedRoute>} />
-      <Route path="/llm-providers" element={<ProtectedRoute><LLMProviders /></ProtectedRoute>} />
+      <Route path="/gitlab-connections" element={<ProtectedRoute adminOnly><GitLabConnections /></ProtectedRoute>} />
+      <Route path="/llm-providers" element={<ProtectedRoute adminOnly><LLMProviders /></ProtectedRoute>} />
       <Route path="/projects" element={<ProtectedRoute><Projects /></ProtectedRoute>} />
       <Route path="/projects/:id" element={<ProtectedRoute><ProjectDetail /></ProtectedRoute>} />
       <Route path="/findings" element={<ProtectedRoute><Findings /></ProtectedRoute>} />
       <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
-      <Route path="/admin/users" element={<ProtectedRoute><AdminUsers /></ProtectedRoute>} />
+      <Route path="/admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
       <Route path="*" element={<Navigate to="/dashboard" replace />} />
     </Routes>
   );

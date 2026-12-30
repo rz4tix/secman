@@ -1,6 +1,6 @@
 # ── Binaries ──
 /secman
-secman.exe
+/secman.exe
 *.exe
 *.exe~
 *.dll
@@ -22,6 +22,9 @@ web/.vite/
 .env
 .env.local
 .env.production
+
+# ── TLS certificate and private key ──
+/tls/
 
 # ── IDE / OS ──
 .idea/

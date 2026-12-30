@@ -1,80 +1,42 @@
 package scanner
 
 import (
-	"bufio"
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
-	"regexp"
+	"path"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/rz4tix/secman/internal/gitlab"
-
 	"github.com/rz4tix/secman/internal/database"
+	"github.com/rz4tix/secman/internal/gitlab"
 	"github.com/rz4tix/secman/internal/models"
+)
+
+// Finding types this scanner produces.
+const (
+	findingSecret     = "hardcoded_secret"
+	findingVulnerable = "vulnerable_dependency"
+)
+
+// Limits on a single scan.
+const (
+	maxTreeEntries        = 50000
+	maxFindingsPerScan    = 5000 // secrets and vulnerable dependencies are counted apart
+	maxDependenciesScan   = 20000
+	defaultMaxRepoSizeMiB = 500
 )
 
 // Scanner handles scanning repositories for security issues.
 type Scanner struct {
 	db       *database.DB
 	fallback *gitlab.Client
-	timeout  time.Duration
-}
-
-// DepFileInfo holds information about a parsed dependency file.
-type DepFileInfo struct {
-	Path      string
-	Ecosystem string
-}
-
-// VulnEntry is a known vulnerable package entry.
-type VulnEntry struct {
-	Package    string `json:"package"`
-	Ecosystem  string `json:"ecosystem"`
-	MaxVersion string `json:"max_version"`
-	Severity   string `json:"severity"`
-	Summary    string `json:"summary"`
-	CVE        string `json:"cve,omitempty"`
-}
-
-// depFilePatterns maps dependency file names to their ecosystem.
-var depFilePatterns = []DepFileInfo{
-	{Path: "package.json", Ecosystem: "npm"},
-	{Path: "package-lock.json", Ecosystem: "npm"},
-	{Path: "yarn.lock", Ecosystem: "npm"},
-	{Path: "go.mod", Ecosystem: "go"},
-	{Path: "go.sum", Ecosystem: "go"},
-	{Path: "requirements.txt", Ecosystem: "pip"},
-	{Path: "Pipfile", Ecosystem: "pip"},
-	{Path: "Pipfile.lock", Ecosystem: "pip"},
-	{Path: "Gemfile", Ecosystem: "rubygems"},
-	{Path: "Gemfile.lock", Ecosystem: "rubygems"},
-	{Path: "Cargo.toml", Ecosystem: "cargo"},
-	{Path: "Cargo.lock", Ecosystem: "cargo"},
-	{Path: "pom.xml", Ecosystem: "maven"},
-	{Path: "build.gradle", Ecosystem: "gradle"},
-	{Path: "composer.json", Ecosystem: "composer"},
-	{Path: "composer.lock", Ecosystem: "composer"},
-	{Path: "nuget.config", Ecosystem: "nuget"},
-	{Path: "packages.config", Ecosystem: "nuget"},
-}
-
-// knownVulns is a minimal database of known vulnerable packages.
-var knownVulns = []VulnEntry{
-	{Package: "lodash", Ecosystem: "npm", MaxVersion: "4.17.20", Severity: "high", Summary: "Prototype Pollution in lodash", CVE: "CVE-2020-8203"},
-	{Package: "axios", Ecosystem: "npm", MaxVersion: "0.21.1", Severity: "medium", Summary: "Server-Side Request Forgery in axios", CVE: "CVE-2021-3749"},
-	{Package: "minimist", Ecosystem: "npm", MaxVersion: "1.2.2", Severity: "high", Summary: "Prototype Pollution in minimist", CVE: "CVE-2021-44906"},
-	{Package: "node-fetch", Ecosystem: "npm", MaxVersion: "2.6.6", Severity: "medium", Summary: "URL length denial of service in node-fetch", CVE: "CVE-2022-2596"},
-	{Package: "glob-parent", Ecosystem: "npm", MaxVersion: "5.1.1", Severity: "low", Summary: "Regular expression denial of service in glob-parent", CVE: "CVE-2020-28469"},
-	{Package: "ansi-regex", Ecosystem: "npm", MaxVersion: "5.0.0", Severity: "medium", Summary: "Regular expression denial of service in ansi-regex", CVE: "CVE-2021-3807"},
-	{Package: "nokogiri", Ecosystem: "rubygems", MaxVersion: "1.13.6", Severity: "high", Summary: "XML External Entity injection in nokogiri", CVE: "CVE-2022-29181"},
-	{Package: "rack", Ecosystem: "rubygems", MaxVersion: "2.2.3", Severity: "medium", Summary: "Denial of service in Rack", CVE: "CVE-2022-30122"},
-	{Package: "golang.org/x/text", Ecosystem: "go", MaxVersion: "0.3.7", Severity: "high", Summary: "Out-of-bounds read in golang.org/x/text", CVE: "CVE-2022-32149"},
-	{Package: "gopkg.in/yaml.v2", Ecosystem: "go", MaxVersion: "2.2.7", Severity: "medium", Summary: "Denial of service via YAML parser", CVE: "CVE-2022-3064"},
-	{Package: "requests", Ecosystem: "pip", MaxVersion: "2.28.1", Severity: "medium", Summary: "Certificate verification issue in requests", CVE: "CVE-2022-30115"},
-	{Package: "urllib3", Ecosystem: "pip", MaxVersion: "1.26.12", Severity: "high", Summary: "Authentication bypass in urllib3", CVE: "CVE-2022-36016"},
+	timeout  time.Duration // for one scan; zero means no limit
+	maxBytes int64         // of file content read by one scan
+	osv      *osvClient    // nil when OSV lookups are off
 }
 
 // New creates a new Scanner.
@@ -83,7 +45,21 @@ func New(db *database.DB, client *gitlab.Client, timeout time.Duration) *Scanner
 		db:       db,
 		fallback: client,
 		timeout:  timeout,
+		maxBytes: defaultMaxRepoSizeMiB << 20,
 	}
+}
+
+// SetMaxRepoSize limits how many mebibytes of file content one scan reads.
+func (s *Scanner) SetMaxRepoSize(mib int) {
+	if mib > 0 {
+		s.maxBytes = int64(mib) << 20
+	}
+}
+
+// EnableOSV looks dependencies up in the OSV database, which sends their names
+// and versions to api.osv.dev.
+func (s *Scanner) EnableOSV() {
+	s.osv = newOSVClient("https://api.osv.dev")
 }
 
 // getClient creates a GitLab client from the database connection.
@@ -99,419 +75,283 @@ func (s *Scanner) getClient(fallback *gitlab.Client) (*gitlab.Client, error) {
 	return nil, err
 }
 
-// ScanProject scans a single project's branch by processing its files from GitLab.
-func (s *Scanner) ScanProject(projectID int64, jobID int64, gitlabProjectID int, branch string) ([]models.Finding, error) {
-	log.Printf("[Scanner] Starting scan for project %d (GitLab ID: %d, branch: %s)", projectID, gitlabProjectID, branch)
+// scanResult collects what one scan saw.
+type scanResult struct {
+	findings     []models.Finding
+	dependencies []models.DependencyFinding
+	packages     []packageRef
 
-	// Get GitLab client from database (or fallback)
-	client, err := s.getClient(s.fallback)
-	if err != nil {
-		s.updateJobStatus(jobID, "failed", nil, fmt.Sprintf("No GitLab client available: %v", err))
-		return nil, fmt.Errorf("no GitLab client available: %w", err)
-	}
-
-	// Update job status to scanning
-	s.updateJobStatus(jobID, "scanning", nil, "")
-
-	// Check if cancelled
-	if s.isJobCancelled(jobID) {
-		log.Printf("[Scanner] Job %d cancelled before scanning started", jobID)
-		return nil, nil
-	}
-
-	// Get repository tree at root level
-	tree, err := client.GetRepositoryTree(gitlabProjectID, "", branch)
-	if err != nil {
-		s.updateJobStatus(jobID, "failed", nil, fmt.Sprintf("Failed to get repository tree: %v", err))
-		return nil, fmt.Errorf("failed to get repository tree: %w", err)
-	}
-
-	var allFindings []models.Finding
-	var depFindings []models.DependencyFinding
-
-	// Initialize dependency scanner for extended analysis
-	depScanner := NewDependencyScanner(s.db)
-
-	// Process all files from the root tree
-	fileCheckCounter := 0
-	for _, file := range tree {
-		if file.Type != "blob" {
-			continue
-		}
-
-		// Periodic cancellation check — every 10 files
-		fileCheckCounter++
-		if fileCheckCounter%10 == 0 {
-			if s.isJobCancelled(jobID) {
-				log.Printf("[Scanner] Job %d cancelled during scan — stopping", jobID)
-				now := time.Now()
-				s.updateRepoStatus(projectID, "cancelled", &now)
-				s.updateJobStatus(jobID, "cancelled", &now, "Cancelled by user")
-				return nil, nil
-			}
-		}
-
-		// Check if it's a dependency file
-		depEcosystem := s.matchDepFile(file.Name)
-		if depEcosystem != "" {
-			findings := s.scanDependencyFile(projectID, gitlabProjectID, file.Path, depEcosystem, branch)
-			allFindings = append(allFindings, findings...)
-
-			// Also run through the dependency scanner for malicious/typosquatting checks
-			content, err := client.GetFileRawContent(gitlabProjectID, file.Path, branch)
-			if err == nil {
-				depResults := depScanner.ScanFile(projectID, jobID, file.Path, content)
-				depFindings = append(depFindings, depResults...)
-			}
-		}
-
-		// Scan source code files for inline imports and suspicious dependencies
-		if isSourceFile(filepath.Ext(file.Name)) {
-			content, err := client.GetFileRawContent(gitlabProjectID, file.Path, branch)
-			if err == nil {
-				depResults := depScanner.ScanFile(projectID, jobID, file.Path, content)
-				depFindings = append(depFindings, depResults...)
-			}
-		}
-
-		// Scan for secrets in files
-		findings := s.scanForSecrets(projectID, gitlabProjectID, file.Name, file.Path, branch)
-		allFindings = append(allFindings, findings...)
-	}
-
-	// Also check common dependency lock files
-	for _, dep := range depFilePatterns {
-		if containsLockFile(tree, dep.Path) {
-			content, err := client.GetFileRawContent(gitlabProjectID, dep.Path, branch)
-			if err != nil {
-				continue
-			}
-			parseFindings := s.parseDepFile(projectID, dep.Path, dep.Ecosystem, content)
-			allFindings = append(allFindings, parseFindings...)
-
-			// Also run dependency scanner on it
-			depResults := depScanner.ScanFile(projectID, jobID, dep.Path, content)
-			depFindings = append(depFindings, depResults...)
-		}
-	}
-
-	// Delete old findings for this project + branch before inserting fresh ones
-	if err := s.deleteFindingsByProjectAndBranch(projectID, branch); err != nil {
-		log.Printf("[Scanner] Error deleting old findings: %v", err)
-	}
-	// Insert findings into database
-	for i := range allFindings {
-		allFindings[i].ProjectID = projectID
-		allFindings[i].Branch = branch
-	}
-
-	if err := s.insertFindings(allFindings); err != nil {
-		log.Printf("[Scanner] Error inserting findings: %v", err)
-	}
-
-	// Delete old dependency findings for this scan job before inserting fresh ones
-	if err := s.deleteDependencyFindingsByJob(jobID); err != nil {
-		log.Printf("[Scanner] Error deleting old dependency findings: %v", err)
-	}
-	// Insert dependency findings
-	if err := depScanner.InsertDependencyFindings(depFindings); err != nil {
-		log.Printf("[Scanner] Error inserting dependency findings: %v", err)
-	}
-
-	// Update repository scan status
-	now := time.Now()
-	s.updateRepoStatus(projectID, "completed", &now)
-	s.updateJobStatus(jobID, "completed", &now, "")
-
-	log.Printf("[Scanner] Completed scan for project %d: %d findings", projectID, len(allFindings))
-	return allFindings, nil
+	read    map[string]bool // files whose content was examined
+	present map[string]bool // files in the tree; nil if the listing was cut short
+	// Files in which a limit cut a check short. What an earlier scan found
+	// there is kept, because it was not looked for this time.
+	secretsCut      map[string]bool
+	dependenciesCut map[string]bool
+	notes           []string // files or checks that were skipped
+	stopped         string   // why the scan ended early, if it did
+	// vulnerabilities could not be fully checked, so earlier ones are kept
+	keepVulnerabilities bool
 }
 
-// matchDepFile checks if a filename matches a known dependency file pattern.
-func (s *Scanner) matchDepFile(filename string) string {
-	for _, dep := range depFilePatterns {
-		if strings.HasSuffix(filename, dep.Path) || filename == dep.Path {
-			return dep.Ecosystem
-		}
-	}
-	return ""
+func newScanResult() *scanResult {
+	return &scanResult{read: map[string]bool{}, secretsCut: map[string]bool{}, dependenciesCut: map[string]bool{}}
 }
 
-// scanDependencyFile scans a specific dependency file for vulnerabilities.
-func (s *Scanner) scanDependencyFile(projectID int64, gitlabProjectID int, filePath, ecosystem, branch string) []models.Finding {
-	client, err := s.getClient(s.fallback)
-	if err != nil {
-		return nil
-	}
-	content, err := client.GetFileRawContent(gitlabProjectID, filePath, branch)
-	if err != nil {
-		return nil
-	}
-	return s.parseDepFile(projectID, filePath, ecosystem, content)
+var vendoredDirectories = map[string]bool{
+	"node_modules": true, "vendor": true, "third_party": true, "bower_components": true, "dist": true, "build": true,
 }
 
-// parseDepFile parses dependency file content and checks against known vulnerabilities.
-func (s *Scanner) parseDepFile(projectID int64, filePath, ecosystem string, content []byte) []models.Finding {
-	if len(content) == 0 {
-		return nil
-	}
-
-	var findings []models.Finding
-
-	switch ecosystem {
-	case "npm":
-		findings = s.parseNPM(filePath, content)
-	case "go":
-		findings = s.parseGoMod(filePath, content)
-	case "pip":
-		findings = s.parseRequirements(filePath, content)
-	case "rubygems":
-		findings = s.parseGemfile(filePath, content)
-	default:
-		findings = s.parseGeneric(filePath, ecosystem, content)
-	}
-
-	return findings
-}
-
-// parseNPM parses package.json for dependencies.
-func (s *Scanner) parseNPM(filePath string, content []byte) []models.Finding {
-	var pkg struct {
-		Dependencies    map[string]string `json:"dependencies"`
-		DevDependencies map[string]string `json:"devDependencies"`
-	}
-	if err := json.Unmarshal(content, &pkg); err != nil {
-		return nil
-	}
-
-	var findings []models.Finding
-	allDeps := make(map[string]string)
-	for k, v := range pkg.Dependencies {
-		allDeps[k] = v
-	}
-	for k, v := range pkg.DevDependencies {
-		allDeps[k] = v
-	}
-
-	for name, version := range allDeps {
-		cleanVer := strings.TrimLeft(version, "^~>=<! ")
-		for _, vuln := range knownVulns {
-			if vuln.Ecosystem != "npm" {
-				continue
-			}
-			if strings.EqualFold(name, vuln.Package) {
-				if compareVersions(cleanVer, vuln.MaxVersion) <= 0 {
-					findings = append(findings, models.Finding{
-						Type:        "vulnerable_dependency",
-						Severity:    models.Severity(vuln.Severity),
-						Title:       fmt.Sprintf("%s: %s", vuln.CVE, vuln.Summary),
-						Description: fmt.Sprintf("Package %s@%s in %s is vulnerable. Fixed in version %s.", name, version, filePath, vuln.MaxVersion),
-						FilePath:    filePath,
-						Status:      models.FindingStatusOpen,
-					})
-				}
-			}
-		}
-	}
-	return findings
-}
-
-// parseGoMod parses go.mod for dependencies.
-func (s *Scanner) parseGoMod(filePath string, content []byte) []models.Finding {
-	var findings []models.Finding
-	scanner := bufio.NewScanner(strings.NewReader(string(content)))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "require (") || strings.HasPrefix(line, "require ") {
-			continue
-		}
-		parts := strings.Fields(line)
-		if len(parts) >= 2 {
-			name := parts[0]
-			version := strings.TrimSuffix(parts[len(parts)-1], "// indirect")
-			version = strings.TrimSpace(version)
-			for _, vuln := range knownVulns {
-				if vuln.Ecosystem != "go" {
-					continue
-				}
-				if strings.Contains(name, vuln.Package) {
-					if compareVersions(version, vuln.MaxVersion) <= 0 {
-						findings = append(findings, models.Finding{
-							Type:        "vulnerable_dependency",
-							Severity:    models.Severity(vuln.Severity),
-							Title:       fmt.Sprintf("%s: %s", vuln.CVE, vuln.Summary),
-							Description: fmt.Sprintf("Package %s@%s in %s is vulnerable. Fixed in version %s.", name, version, filePath, vuln.MaxVersion),
-							FilePath:    filePath,
-							Status:      models.FindingStatusOpen,
-						})
-					}
-				}
-			}
-		}
-	}
-	return findings
-}
-
-// parseRequirements parses pip requirements.txt.
-func (s *Scanner) parseRequirements(filePath string, content []byte) []models.Finding {
-	var findings []models.Finding
-	scanner := bufio.NewScanner(strings.NewReader(string(content)))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
-			continue
-		}
-		parts := strings.SplitN(line, "==", 2)
-		if len(parts) == 2 {
-			name := strings.TrimSpace(parts[0])
-			version := strings.TrimSpace(parts[1])
-			for _, vuln := range knownVulns {
-				if vuln.Ecosystem != "pip" {
-					continue
-				}
-				if strings.EqualFold(name, vuln.Package) {
-					if compareVersions(version, vuln.MaxVersion) <= 0 {
-						findings = append(findings, models.Finding{
-							Type:        "vulnerable_dependency",
-							Severity:    models.Severity(vuln.Severity),
-							Title:       fmt.Sprintf("%s: %s", vuln.CVE, vuln.Summary),
-							Description: fmt.Sprintf("Package %s@%s in %s is vulnerable. Fixed in version %s.", name, version, filePath, vuln.MaxVersion),
-							FilePath:    filePath,
-							Status:      models.FindingStatusOpen,
-						})
-					}
-				}
-			}
-		}
-	}
-	return findings
-}
-
-// parseGemfile parses Gemfile for dependencies.
-func (s *Scanner) parseGemfile(filePath string, content []byte) []models.Finding {
-	var findings []models.Finding
-	scanner := bufio.NewScanner(strings.NewReader(string(content)))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "gem ") {
-			parts := strings.Split(line, ",")
-			if len(parts) >= 1 {
-				name := strings.Trim(strings.TrimPrefix(parts[0], "gem "), "'\" ")
-				version := ""
-				if len(parts) >= 2 {
-					version = strings.Trim(strings.TrimPrefix(parts[1], "'"), "'\" ")
-				}
-				for _, vuln := range knownVulns {
-					if vuln.Ecosystem != "rubygems" {
-						continue
-					}
-					if strings.EqualFold(name, vuln.Package) && version != "" {
-						if compareVersions(version, vuln.MaxVersion) <= 0 {
-							findings = append(findings, models.Finding{
-								Type:        "vulnerable_dependency",
-								Severity:    models.Severity(vuln.Severity),
-								Title:       fmt.Sprintf("%s: %s", vuln.CVE, vuln.Summary),
-								Description: fmt.Sprintf("Gem %s (%s) in %s is vulnerable. Fixed in version %s.", name, version, filePath, vuln.MaxVersion),
-								FilePath:    filePath,
-								Status:      models.FindingStatusOpen,
-							})
-						}
-					}
-				}
-			}
-		}
-	}
-	return findings
-}
-
-// parseGeneric performs basic line-level scanning for any dep file.
-func (s *Scanner) parseGeneric(filePath, ecosystem string, content []byte) []models.Finding {
-	var findings []models.Finding
-	scanner := bufio.NewScanner(strings.NewReader(string(content)))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
-			continue
-		}
-		parts := strings.Fields(line)
-		if len(parts) >= 2 {
-			name := parts[0]
-			version := parts[len(parts)-1]
-			for _, vuln := range knownVulns {
-				if vuln.Ecosystem != ecosystem {
-					continue
-				}
-				if strings.Contains(strings.ToLower(name), strings.ToLower(vuln.Package)) {
-					if compareVersions(version, vuln.MaxVersion) <= 0 {
-						findings = append(findings, models.Finding{
-							Type:        "vulnerable_dependency",
-							Severity:    models.Severity(vuln.Severity),
-							Title:       fmt.Sprintf("%s: %s", vuln.CVE, vuln.Summary),
-							Description: fmt.Sprintf("Package %s@%s in %s is vulnerable. Fixed in version %s.", name, version, filePath, vuln.MaxVersion),
-							FilePath:    filePath,
-							Status:      models.FindingStatusOpen,
-						})
-					}
-				}
-			}
-		}
-	}
-	return findings
-}
-
-// containsLockFile checks if a lock file exists in the tree.
-func containsLockFile(tree []gitlab.FileInfo, name string) bool {
-	for _, f := range tree {
-		if f.Name == name && f.Type == "blob" {
+func isVendored(filePath string) bool {
+	for _, dir := range strings.Split(path.Dir(filePath), "/") {
+		if vendoredDirectories[dir] {
 			return true
 		}
 	}
 	return false
 }
 
-// compareVersions compares two semver-ish versions. Returns -1 if v1 < v2, 0 if equal, 1 if v1 > v2.
-func compareVersions(v1, v2 string) int {
-	v1 = strings.TrimLeft(v1, "^~>=<! ")
-	v2 = strings.TrimLeft(v2, "^~>=<! ")
-
-	parts1 := strings.Split(v1, ".")
-	parts2 := strings.Split(v2, ".")
-
-	maxLen := len(parts1)
-	if len(parts2) > maxLen {
-		maxLen = len(parts2)
-	}
-
-	for i := 0; i < maxLen; i++ {
-		var n1, n2 int
-		fmt.Sscanf(partOrZero(parts1, i), "%d", &n1)
-		fmt.Sscanf(partOrZero(parts2, i), "%d", &n2)
-		if n1 < n2 {
-			return -1
-		}
-		if n1 > n2 {
+// scanOrder puts a project's own files first, shallowest first, so that a scan
+// which runs out of time or size has covered what matters most.
+func scanOrder(a, b gitlab.FileInfo) int {
+	if av, bv := isVendored(a.Path), isVendored(b.Path); av != bv {
+		if av {
 			return 1
 		}
+		return -1
 	}
-	return 0
+	if d := strings.Count(a.Path, "/") - strings.Count(b.Path, "/"); d != 0 {
+		return d
+	}
+	return strings.Compare(a.Path, b.Path)
 }
 
-func partOrZero(parts []string, idx int) string {
-	if idx < len(parts) {
-		re := regexp.MustCompile(`^(\d+)`)
-		m := re.FindString(parts[idx])
-		if m != "" {
-			return m
+func needsContent(name string) bool {
+	return detectEcosystem(name) != "" || isSourceFile(path.Ext(name)) ||
+		shouldScanForSecrets(name) || strings.HasSuffix(name, "package.json") ||
+		strings.HasSuffix(name, "requirements.txt")
+}
+
+// examine runs every check on one file. A file that makes a parser fail is
+// reported as an error and does not stop the scan.
+func (s *Scanner) examine(r *scanResult, deps *DependencyScanner, projectID, jobID int64, filePath string, content []byte) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("[Scanner] Failed on %q: %v\n%s", filePath, p, debug.Stack())
+			err = fmt.Errorf("parser failed on %s", filePath)
 		}
-		return "0"
+	}()
+
+	base := path.Base(filePath)
+	if len(r.dependencies) < maxDependenciesScan {
+		r.dependencies = append(r.dependencies, deps.ScanFile(projectID, jobID, filePath, content)...)
+	} else if detectEcosystem(base) != "" || isSourceFile(path.Ext(base)) {
+		r.dependenciesCut[filePath] = true
 	}
-	return "0"
+	r.packages = append(r.packages, extractPackages(filePath, content)...)
+	if shouldScanForSecrets(base) {
+		if len(r.findings) >= maxFindingsPerScan {
+			r.secretsCut[filePath] = true
+		} else {
+			found, truncated := findSecrets(filePath, content, s.db.Fingerprint)
+			r.findings = append(r.findings, found...)
+			if truncated {
+				r.secretsCut[filePath] = true
+			}
+		}
+	}
+	return nil
+}
+
+// readRepository reads and examines the files of a branch. It returns nil when
+// the job was cancelled.
+func (s *Scanner) readRepository(ctx context.Context, client *gitlab.Client, projectID, jobID int64, gitlabProjectID int, branch string) (*scanResult, error) {
+	files, truncated, err := client.ListRepositoryFiles(gitlabProjectID, branch, maxTreeEntries)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list repository files: %w", err)
+	}
+	slices.SortFunc(files, scanOrder)
+
+	r := newScanResult()
+	if truncated {
+		r.stopped = fmt.Sprintf("only the first %d entries of the repository tree were listed", maxTreeEntries)
+	} else {
+		r.present = map[string]bool{}
+		for _, f := range files {
+			r.present[f.Path] = true
+		}
+	}
+
+	deps := NewDependencyScanner(s.db)
+	var used int64
+	var tooLarge, failed int
+	for i, file := range files {
+		if i%10 == 0 && s.isJobCancelled(jobID) {
+			return nil, nil
+		}
+		if ctx.Err() != nil {
+			r.stopped = fmt.Sprintf("timed out after %s with %d of %d files checked", s.timeout, i, len(files))
+			break
+		}
+		if !needsContent(path.Base(file.Path)) {
+			continue
+		}
+
+		content, err := client.GetFileRawContent(gitlabProjectID, file.Path, branch)
+		if errors.Is(err, gitlab.ErrTooLarge) {
+			tooLarge++
+			continue
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				r.stopped = fmt.Sprintf("timed out after %s with %d of %d files checked", s.timeout, i, len(files))
+				break
+			}
+			log.Printf("[Scanner] Error reading %q: %v", file.Path, err)
+			failed++
+			continue
+		}
+		if used += int64(len(content)); used > s.maxBytes {
+			r.stopped = fmt.Sprintf("reached the %d MB size limit with %d of %d files checked", s.maxBytes>>20, i, len(files))
+			break
+		}
+
+		if err := s.examine(r, deps, projectID, jobID, file.Path, content); err != nil {
+			failed++
+			continue
+		}
+		r.read[file.Path] = true
+	}
+
+	if tooLarge > 0 {
+		r.notes = append(r.notes, fmt.Sprintf("%d file(s) over %d MB were not checked", tooLarge, gitlab.MaxFileSize>>20))
+	}
+	if failed > 0 {
+		r.notes = append(r.notes, fmt.Sprintf("%d file(s) could not be read", failed))
+	}
+	if n := len(r.secretsCut); n > 0 {
+		r.notes = append(r.notes, fmt.Sprintf("not every secret was reported in %d file(s): the limit is %d a file and %d a scan",
+			n, maxFindingsPerFile, maxFindingsPerScan))
+	}
+	if n := len(r.dependenciesCut); n > 0 {
+		r.notes = append(r.notes, fmt.Sprintf("the limit of %d dependency findings was reached, %d file(s) were not checked",
+			maxDependenciesScan, n))
+	}
+	return r, nil
+}
+
+// addVulnerabilities turns the collected packages into findings.
+func (s *Scanner) addVulnerabilities(ctx context.Context, r *scanResult) {
+	var matches [][]vulnerability
+	if s.osv != nil && len(r.packages) > 0 {
+		var err error
+		if matches, err = s.osv.lookup(ctx, r.packages); err != nil {
+			log.Printf("[Scanner] OSV lookup failed: %v", err)
+			r.notes = append(r.notes, "the OSV lookup failed, only the built-in list was checked")
+			r.keepVulnerabilities = true
+			matches = nil
+		}
+	}
+	if matches == nil {
+		for _, p := range r.packages {
+			matches = append(matches, matchKnown(p))
+		}
+	}
+
+	added := 0
+	for i, p := range r.packages {
+		for _, v := range matches[i] {
+			if added >= maxFindingsPerScan {
+				r.notes = append(r.notes, fmt.Sprintf("only the first %d vulnerable dependencies were reported", maxFindingsPerScan))
+				r.keepVulnerabilities = true
+				return
+			}
+			added++
+			advice := "No fixed version is listed."
+			if v.Fixed != "" {
+				advice = fmt.Sprintf("Fixed in version %s.", v.Fixed)
+			}
+			r.findings = append(r.findings, models.Finding{
+				Type:        findingVulnerable,
+				Severity:    models.Severity(v.Severity),
+				Title:       fmt.Sprintf("%s: %s", v.ID, v.Summary),
+				Description: fmt.Sprintf("Package %s@%s in %s is affected. %s", p.Name, p.Declared, p.File, advice),
+				FilePath:    p.File,
+				Status:      models.FindingStatusOpen,
+				Fingerprint: s.db.Fingerprint(findingVulnerable, v.ID, p.File, p.Name),
+			})
+		}
+	}
+}
+
+// ScanProject scans a single project's branch by processing its files from GitLab.
+func (s *Scanner) ScanProject(projectID int64, jobID int64, gitlabProjectID int, branch string) ([]models.Finding, error) {
+	log.Printf("[Scanner] Starting scan for project %d (GitLab ID: %d, branch: %s)", projectID, gitlabProjectID, branch)
+
+	fail := func(err error) ([]models.Finding, error) {
+		s.finish(projectID, jobID, "failed", err.Error())
+		return nil, err
+	}
+
+	// Get GitLab client from database (or fallback)
+	client, err := s.getClient(s.fallback)
+	if err != nil {
+		return fail(fmt.Errorf("no GitLab client available: %w", err))
+	}
+
+	if s.isJobCancelled(jobID) {
+		log.Printf("[Scanner] Job %d cancelled before scanning started", jobID)
+		return nil, nil
+	}
+	s.updateJobStatus(jobID, "scanning", nil, "")
+
+	ctx := context.Background()
+	if s.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+	}
+
+	r, err := s.readRepository(ctx, client.WithContext(ctx), projectID, jobID, gitlabProjectID, branch)
+	if err != nil {
+		return fail(err)
+	}
+	if r == nil || s.isJobCancelled(jobID) {
+		log.Printf("[Scanner] Job %d cancelled during scan — stopping", jobID)
+		s.finish(projectID, jobID, "cancelled", "Cancelled by user")
+		return nil, nil
+	}
+	s.addVulnerabilities(ctx, r)
+
+	if err := s.store(projectID, jobID, branch, r); err != nil {
+		return fail(fmt.Errorf("failed to store results: %w", err))
+	}
+
+	// A scan that ended early is shown as failed, so it is not taken for a
+	// clean result. What it did find is kept.
+	status, message := "completed", strings.Join(r.notes, "; ")
+	if r.stopped != "" {
+		status, message = "failed", strings.Join(append([]string{r.stopped}, r.notes...), "; ")
+	}
+	if message != "" {
+		message = "Incomplete scan: " + message
+	}
+	s.finish(projectID, jobID, status, message)
+
+	log.Printf("[Scanner] Finished scan for project %d: %d findings", projectID, len(r.findings))
+	return r.findings, nil
+}
+
+// finish records the outcome on both the job and the project.
+func (s *Scanner) finish(projectID, jobID int64, status, message string) {
+	now := time.Now()
+	s.updateRepoStatus(projectID, status, &now)
+	s.updateJobStatus(jobID, status, &now, message)
 }
 
 // isJobCancelled checks if a scan job has been cancelled.
 func (s *Scanner) isJobCancelled(jobID int64) bool {
 	var status string
-	err := s.db.QueryRow("SELECT status FROM scan_jobs WHERE id = $1", jobID).Scan(&status)
+	err := s.db.QueryRow(s.db.Rebind("SELECT status FROM scan_jobs WHERE id = ?"), jobID).Scan(&status)
 	if err != nil {
 		return false
 	}
@@ -520,28 +360,9 @@ func (s *Scanner) isJobCancelled(jobID int64) bool {
 
 // updateJobStatus updates the status of a scan job.
 func (s *Scanner) updateJobStatus(jobID int64, status string, completedAt *time.Time, errMsg string) {
-	var err error
-	if s.db.Type == "postgres" {
-		if completedAt != nil {
-			_, err = s.db.Exec(
-				"UPDATE scan_jobs SET status = $1, completed_at = $2, error_message = $3 WHERE id = $4",
-				status, *completedAt, errMsg, jobID)
-		} else {
-			_, err = s.db.Exec(
-				"UPDATE scan_jobs SET status = $1, error_message = $2 WHERE id = $3",
-				status, errMsg, jobID)
-		}
-	} else {
-		if completedAt != nil {
-			_, err = s.db.Exec(
-				"UPDATE scan_jobs SET status = ?, completed_at = ?, error_message = ? WHERE id = ?",
-				status, *completedAt, errMsg, jobID)
-		} else {
-			_, err = s.db.Exec(
-				"UPDATE scan_jobs SET status = ?, error_message = ? WHERE id = ?",
-				status, errMsg, jobID)
-		}
-	}
+	_, err := s.db.Exec(
+		s.db.Rebind("UPDATE scan_jobs SET status = ?, completed_at = ?, error_message = ? WHERE id = ?"),
+		status, completedAt, errMsg, jobID)
 	if err != nil {
 		log.Printf("[Scanner] Error updating job %d: %v", jobID, err)
 	}
@@ -549,91 +370,10 @@ func (s *Scanner) updateJobStatus(jobID int64, status string, completedAt *time.
 
 // updateRepoStatus updates the scan status of a repository record.
 func (s *Scanner) updateRepoStatus(projectID int64, status string, lastScannedAt *time.Time) {
-	var err error
-	if s.db.Type == "postgres" {
-		_, err = s.db.Exec(
-			"UPDATE repositories SET scan_status = $1, last_scanned_at = $2, updated_at = CURRENT_TIMESTAMP WHERE project_id = $3",
-			status, lastScannedAt, projectID)
-	} else {
-		_, err = s.db.Exec(
-			"UPDATE repositories SET scan_status = ?, last_scanned_at = ?, updated_at = CURRENT_TIMESTAMP WHERE project_id = ?",
-			status, lastScannedAt, projectID)
-	}
+	_, err := s.db.Exec(
+		s.db.Rebind("UPDATE repositories SET scan_status = ?, last_scanned_at = ?, updated_at = CURRENT_TIMESTAMP WHERE project_id = ?"),
+		status, lastScannedAt, projectID)
 	if err != nil {
 		log.Printf("[Scanner] Error updating repo status for project %d: %v", projectID, err)
 	}
-}
-
-// deleteFindingsByProjectAndBranch removes all findings for a project+branch before a fresh scan.
-func (s *Scanner) deleteFindingsByProjectAndBranch(projectID int64, branch string) error {
-	var err error
-	if s.db.Type == "postgres" {
-		_, err = s.db.Exec(
-			`DELETE FROM findings WHERE project_id = $1 AND branch = $2`,
-			projectID, branch,
-		)
-	} else {
-		_, err = s.db.Exec(
-			`DELETE FROM findings WHERE project_id = ? AND branch = ?`,
-			projectID, branch,
-		)
-	}
-	if err != nil {
-		log.Printf("[Scanner] Error deleting existing findings for project %d branch %s: %v", projectID, branch, err)
-		return err
-	}
-	return nil
-}
-
-// deleteDependencyFindingsByJob removes all dependency findings for a scan job before inserting fresh ones.
-func (s *Scanner) deleteDependencyFindingsByJob(jobID int64) error {
-	var err error
-	if s.db.Type == "postgres" {
-		_, err = s.db.Exec(
-			`DELETE FROM dependency_findings WHERE scan_job_id = $1`,
-			jobID,
-		)
-	} else {
-		_, err = s.db.Exec(
-			`DELETE FROM dependency_findings WHERE scan_job_id = ?`,
-			jobID,
-		)
-	}
-	if err != nil {
-		log.Printf("[Scanner] Error deleting existing dependency findings for job %d: %v", jobID, err)
-		return err
-	}
-	return nil
-}
-
-// insertFindings inserts findings into the database.
-func (s *Scanner) insertFindings(findings []models.Finding) error {
-	if len(findings) == 0 {
-		return nil
-	}
-	for _, f := range findings {
-		var depID interface{}
-		if f.DependencyID != nil {
-			depID = *f.DependencyID
-		}
-		var err error
-		if s.db.Type == "postgres" {
-			_, err = s.db.Exec(
-				`INSERT INTO findings (project_id, dependency_id, type, severity, title, description, file_path, line_number, branch, status)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
- ON CONFLICT DO NOTHING`,
-				f.ProjectID, depID, f.Type, f.Severity, f.Title, f.Description, f.FilePath, f.LineNumber, f.Branch, f.Status,
-			)
-		} else {
-			_, err = s.db.Exec(
-				`INSERT OR IGNORE INTO findings (project_id, dependency_id, type, severity, title, description, file_path, line_number, branch, status)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				f.ProjectID, depID, f.Type, f.Severity, f.Title, f.Description, f.FilePath, f.LineNumber, f.Branch, f.Status,
-			)
-		}
-		if err != nil {
-			log.Printf("[Scanner] Error inserting finding: %v", err)
-		}
-	}
-	return nil
 }

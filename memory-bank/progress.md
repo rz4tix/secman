@@ -8,7 +8,7 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 |-------|-----------|
 | Backend | Go 1.27, chi router, pgx (PostgreSQL) / go-sqlite3 |
 | Frontend | React 19, TypeScript 5, Vite 8, react-router-dom 7 |
-| Auth | JWT (access + refresh tokens) |
+| Auth | JWT: access token in memory, refresh token in an HttpOnly cookie |
 | DB | PostgreSQL 18 / SQLite 3 |
 
 ---
@@ -80,7 +80,7 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 | GitLab Connections | `/gitlab-connections` | ✅ CRUD, test connection |
 | LLM Providers | `/llm-providers` | ✅ CRUD, verify_tls toggle |
 | Profile | `/profile` | ✅ Update username, change password |
-| Admin Users | `/admin/users` | ✅ CRUD, password reset |
+| Admin Users | `/admin/users` | ✅ CRUD, password reset, project access |
 
 ### Infrastructure
 - ✅ Shared CSS design tokens (pixel borders/shadows/fonts)
@@ -89,8 +89,25 @@ Security scanner dashboard for GitLab projects. Discovers projects, scans for vu
 
 ---
 
+## Security fixes (2026-12-30)
+All findings in `SECURITY-REVIEW.md` (S-01 to S-15) were addressed, at the owner's request, including auth flow and backend changes. Status per finding is in that file.
+- Registration removed. Sessions are revoked on password reset, role change and deletion.
+- Non-admins see only assigned projects (Users → Projects). `PROJECT_ACCESS=all` restores the old behaviour.
+- Compose serves HTTPS only (`nginx/`). `SECRETS_KEY` is required.
+- `cmd/secman/main.go` was rewritten (the original was never committed).
+- Tests: `go test ./...` (needs CGO; `TEST_POSTGRES_DSN` runs the API tests on PostgreSQL). There are no frontend tests.
+
 ## Remaining / Not Started
-- None — all planned pages are implemented.
+- All planned pages are implemented.
+
+### Known bugs (not security, not fixed)
+- Findings sort by severity alphabetically, so critical ones come last.
+- The dashboard dependency count is always 0 (the `dependencies` table is never filled).
+- "Cancel" on one row of the Projects page cancels every scan.
+- LLM endpoint: the server appends `/v1/chat/completions`, so a URL ending in `/v1` (as the form's placeholder suggests) is wrong.
+- Only the first GitLab connection is used.
+- Scan history on the project page paginates all projects' jobs, then filters.
+- The supply-chain "malicious / typosquat" check has false positives.
 
 ---
 

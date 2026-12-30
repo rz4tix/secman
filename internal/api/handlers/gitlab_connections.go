@@ -3,8 +3,10 @@ package handlers
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -13,6 +15,7 @@ import (
 	"github.com/rz4tix/secman/internal/database"
 	"github.com/rz4tix/secman/internal/gitlab"
 	"github.com/rz4tix/secman/internal/models"
+	"github.com/rz4tix/secman/internal/netguard"
 )
 
 // GitLabConnectionHandler handles CRUD for GitLab connections.
@@ -93,6 +96,17 @@ func (h *GitLabConnectionHandler) Create(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if err := netguard.ValidateBaseURL(input.URL); err != nil {
+		response.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sealedToken, err := h.db.SealSecret(input.Token)
+	if err != nil {
+		log.Printf("[GitLab] failed to encrypt token: %v", err)
+		response.WriteError(w, http.StatusInternalServerError, "failed to create connection")
+		return
+	}
+
 	verifyTLS := true
 	if input.VerifyTLS != nil {
 		verifyTLS = *input.VerifyTLS
@@ -112,7 +126,7 @@ func (h *GitLabConnectionHandler) Create(w http.ResponseWriter, r *http.Request)
 	if h.db.Type == "postgres" {
 		err := h.db.QueryRow(
 			"INSERT INTO gitlab_connections (name, url, token, verify_tls, page_size, max_retries, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, name, url, verify_tls, page_size, max_retries, created_at, updated_at",
-			input.Name, input.URL, input.Token, verifyTLS, pageSize, maxRetries, now, now,
+			input.Name, input.URL, sealedToken, verifyTLS, pageSize, maxRetries, now, now,
 		).Scan(&c.ID, &c.Name, &c.URL, &c.VerifyTLS, &c.PageSize, &c.MaxRetries, &c.CreatedAt, &c.UpdatedAt)
 		if err != nil {
 			response.WriteError(w, http.StatusConflict, "failed to create connection: "+err.Error())
@@ -121,7 +135,7 @@ func (h *GitLabConnectionHandler) Create(w http.ResponseWriter, r *http.Request)
 	} else {
 		res, err := h.db.Exec(
 			"INSERT INTO gitlab_connections (name, url, token, verify_tls, page_size, max_retries, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			input.Name, input.URL, input.Token, verifyTLS, pageSize, maxRetries, now, now,
+			input.Name, input.URL, sealedToken, verifyTLS, pageSize, maxRetries, now, now,
 		)
 		if err != nil {
 			response.WriteError(w, http.StatusConflict, "failed to create connection: "+err.Error())
@@ -167,6 +181,10 @@ func (h *GitLabConnectionHandler) Update(w http.ResponseWriter, r *http.Request)
 		response.WriteError(w, http.StatusBadRequest, "name and url are required")
 		return
 	}
+	if err := netguard.ValidateBaseURL(input.URL); err != nil {
+		response.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	var current models.GitLabConnection
 	err = h.db.QueryRow(
@@ -182,13 +200,25 @@ func (h *GitLabConnectionHandler) Update(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	token := current.Token
-	if input.Token != "" {
-		token = input.Token
-	}
 	verifyTLS := current.VerifyTLS
 	if input.VerifyTLS != nil {
 		verifyTLS = *input.VerifyTLS
+	}
+
+	// The stored token must not follow a new URL, or travel without certificate
+	// checks, unless the person changing that knows it.
+	redirected := strings.TrimRight(input.URL, "/") != strings.TrimRight(current.URL, "/")
+	if input.Token == "" && (redirected || (current.VerifyTLS && !verifyTLS)) {
+		response.WriteError(w, http.StatusBadRequest, "enter the token again to change the URL or turn off TLS verification")
+		return
+	}
+	token := current.Token
+	if input.Token != "" {
+		if token, err = h.db.SealSecret(input.Token); err != nil {
+			log.Printf("[GitLab] failed to encrypt token: %v", err)
+			response.WriteError(w, http.StatusInternalServerError, "failed to update connection")
+			return
+		}
 	}
 	pageSize := current.PageSize
 	if input.PageSize != nil {
@@ -266,8 +296,12 @@ func (h *GitLabConnectionHandler) Test(w http.ResponseWriter, r *http.Request) {
 	if input.VerifyTLS != nil {
 		verifyTLS = *input.VerifyTLS
 	}
+	if err := netguard.ValidateBaseURL(input.URL); err != nil {
+		response.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
-	client := gitlab.NewClient(input.URL, input.Token, verifyTLS, 100, 3)
+	client := gitlab.NewClient(input.URL, input.Token, verifyTLS, 100, 1).WithContext(r.Context())
 	err := client.TestConnection()
 	if err != nil {
 		response.WriteJSON(w, http.StatusOK, map[string]interface{}{
@@ -300,5 +334,3 @@ func (h *GitLabConnectionHandler) p(query string) string {
 	}
 	return result
 }
-
-

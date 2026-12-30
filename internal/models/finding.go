@@ -17,11 +17,11 @@ const (
 type FindingStatus string
 
 const (
-	FindingStatusOpen       FindingStatus = "open"
-	FindingStatusInProgress FindingStatus = "in_progress"
-	FindingStatusResolved   FindingStatus = "resolved"
+	FindingStatusOpen          FindingStatus = "open"
+	FindingStatusInProgress    FindingStatus = "in_progress"
+	FindingStatusResolved      FindingStatus = "resolved"
 	FindingStatusFalsePositive FindingStatus = "false_positive"
-	FindingStatusWontFix    FindingStatus = "wont_fix"
+	FindingStatusWontFix       FindingStatus = "wont_fix"
 )
 
 // Finding represents a security finding discovered during scanning.
@@ -39,4 +39,6 @@ type Finding struct {
 	Status       FindingStatus `json:"status" db:"status"`
 	CreatedAt    time.Time     `json:"created_at" db:"created_at"`
 	UpdatedAt    time.Time     `json:"updated_at" db:"updated_at"`
+	// Fingerprint recognises the same finding in a later scan.
+	Fingerprint string `json:"-" db:"fingerprint"`
 }

@@ -56,10 +56,14 @@ cd secman
 
 # Ortam değişkenlerini kopyala
 cp .env.example .env
-# .env dosyasını düzenle: API_JWT_SECRET zorunlu, GITLAB_TOKEN isteğe bağlı
+# .env dosyasını düzenle. Zorunlu: API_JWT_SECRET, SECRETS_KEY, POSTGRES_PASSWORD
+# ve ilk kurulumda DEFAULT_PASSWORD.
+# Her anahtar için ayrı bir değer üretin: openssl rand -hex 32
 ```
 
 ### 2. Geliştirme Ortamı
+
+SQLite sürücüsü CGO gerektirir (bir C derleyicisi kurulu olmalı).
 
 #### Sadece API (SQLite)
 
@@ -89,13 +93,28 @@ npm run dev
 cd web && npm install && npm run build && cd ..
 
 # Tüm servisleri başlat
-docker compose up -d
+docker compose up -d --build
 
-# Frontend: http://localhost:3000
-# API:      http://localhost:8080
+# Frontend: https://localhost:3000
+# API:      http://127.0.0.1:8080  (yalnızca bu makineden)
 ```
 
-> Varsayılan giriş: `admin` / `admin123` (**hemen değiştirin**)
+İlk açılışta:
+
+- `tls/` klasöründe self-signed bir sertifika üretilir, tarayıcı uyarı verir. Kendi sertifikanızı `tls/server.crt` ve `tls/server.key` olarak koyup frontend'i yeniden başlatın.
+- İlk admin `DEFAULT_USER` (`admin`) adı ve `DEFAULT_PASSWORD` şifresiyle oluşturulur. Hiç admin yokken `DEFAULT_PASSWORD` zorunludur (en az 8 karakter). İlk girişten sonra şifreyi değiştirin.
+
+### Eski sürümden yükseltme
+
+- `.env` dosyasına `SECRETS_KEY` ekleyin ve `API_JWT_SECRET` değerini en az 32 rastgele karakter yapın. Aksi halde API başlamaz.
+- Herkesin yeniden giriş yapması gerekir (eski oturumlar silinir).
+- Normal kullanıcılar artık yalnızca kendilerine atanan projeleri görür. Admin, **Users → Projects** ekranından atama yapar. Eski davranış için `PROJECT_ACCESS=all`.
+- Arayüz artık HTTPS üzerinden çalışır (`https://localhost:3000`).
+- Mevcut PostgreSQL verisi eski şifresini korur. Değiştirmek isterseniz önce veritabanında değiştirin (`ALTER USER secman PASSWORD '...'`), sonra `.env` dosyasında.
+- Admin hâlâ `admin123` kullanıyorsa API her açılışta uyarır. Şifreyi **Profile** ekranından değiştirin.
+- `/api/v1/auth/register` kaldırıldı, kullanıcıları admin oluşturur.
+- API istemcileri: refresh token artık yanıt gövdesinde dönmez, `secman_refresh` cookie'si olarak gelir. `refresh` ve `logout` istekleri `X-Requested-With` header'ı ister.
+- API container'ı root olmayan bir kullanıcıyla (UID 10001) çalışır. `secman-data` volume'unda root'a ait eski dosyalar varsa sahipliğini değiştirin.
 
 ---
 
@@ -138,6 +157,8 @@ secman/
 ├── Dockerfile               # Multi-stage Go build
 ├── docker-compose.yml       # API + PostgreSQL + Nginx
 ├── nginx.conf               # Frontend reverse proxy config
+├── nginx/                   # HTTPS'li nginx imajı
+├── tls/                     # Sertifika ve anahtar (git'e girmez)
 ├── .env.example             # Ortam değişkenleri şablonu
 ├── memory-bank/             # Proje durumu dokümantasyonu
 └── README.md
@@ -145,17 +166,20 @@ secman/
 
 ## 📡 API Referansı
 
-Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerektiren endpoint'ler `Authorization: Bearer <token>` header'ı ile korunur.
+Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerektiren endpoint'ler `Authorization: Bearer <access token>` header'ı ile korunur.
+
+**Auth sütunu:** ❌ herkese açık, ✅ giriş yapmış kullanıcı (proje verisi kullanıcının görebildiği projelerle sınırlıdır), Admin yalnızca admin.
 
 ### Kimlik Doğrulama
 
 | Metot | Endpoint | Auth | Açıklama |
 |--------|----------|------|----------|
-| `POST` | `/api/v1/auth/register` | ❌ | Yeni kullanıcı kaydı |
-| `POST` | `/api/v1/auth/login` | ❌ | Giriş, access + refresh token döner |
-| `POST` | `/api/v1/auth/refresh` | ❌ | Refresh token ile yeni access token |
-| `POST` | `/api/v1/auth/logout` | ✅ | Oturumu sonlandır |
+| `POST` | `/api/v1/auth/login` | ❌ | Giriş: access token döner, refresh token cookie olarak gelir |
+| `POST` | `/api/v1/auth/refresh` | Cookie | Yeni access token (`X-Requested-With` gerekli) |
+| `POST` | `/api/v1/auth/logout` | Cookie | Oturumu sonlandır (`X-Requested-With` gerekli) |
 | `GET` | `/api/v1/auth/me` | ✅ | Mevcut kullanıcı bilgisi |
+| `PUT` | `/api/v1/auth/profile` | ✅ | Kullanıcı adını güncelle |
+| `PUT` | `/api/v1/auth/change-password` | ✅ | Şifre değiştir (diğer oturumlar kapanır) |
 
 ### Sistem
 
@@ -164,49 +188,48 @@ Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerek
 | `GET` | `/api/v1/health` | ❌ | Sağlık kontrolü |
 | `GET` | `/api/v1/stats` | ✅ | Platform istatistikleri |
 
+### Projeler ve Bulgular
+
+| Metot | Endpoint | Auth | Açıklama |
+|--------|----------|------|----------|
+| `GET` | `/api/v1/projects` | ✅ | Projeleri listele |
+| `GET` | `/api/v1/projects/:id` | ✅ | Proje detayı |
+| `GET` | `/api/v1/projects/:id/branches` | ✅ | Proje branch'leri |
+| `GET` | `/api/v1/projects/:id/findings` | ✅ | Proje bulguları |
+| `GET` | `/api/v1/projects/:id/dependencies` | ✅ | Proje bağımlılıkları |
+| `GET` | `/api/v1/findings` | ✅ | Tüm bulgular (filtrelenebilir) |
+| `GET` | `/api/v1/dependencies` | ✅ | Tüm bağımlılık bulguları |
+| `GET` | `/api/v1/scan-jobs` | ✅ | Tarama geçmişi |
+| `GET` | `/api/v1/scan-jobs/:id` | ✅ | Tarama detayı |
+
+### Tarama İşlemleri
+
+| Metot | Endpoint | Auth | Açıklama |
+|--------|----------|------|----------|
+| `POST` | `/api/v1/projects/sync` | Admin | GitLab'dan projeleri al |
+| `POST` | `/api/v1/projects/scan-all` | Admin | Tüm projeleri tara |
+| `POST` | `/api/v1/projects/:id/scan` | Admin | Projeyi tara |
+| `POST` | `/api/v1/projects/:id/llm-summary` | Admin | LLM özeti üret |
+| `POST` | `/api/v1/scan-jobs/:id/cancel` | Admin | Taramayı iptal et |
+| `POST` | `/api/v1/scan-jobs/cancel-all` | Admin | Tüm taramaları iptal et |
+
 ### GitLab Bağlantıları
 
 | Metot | Endpoint | Auth | Açıklama |
 |--------|----------|------|----------|
-| `GET` | `/api/v1/gitlab-connections` | ✅ | Bağlantıları listele |
+| `GET` | `/api/v1/gitlab-connections` | Admin | Bağlantıları listele |
+| `GET` | `/api/v1/gitlab-connections/:id` | Admin | Bağlantı detayı |
 | `POST` | `/api/v1/gitlab-connections` | Admin | Yeni bağlantı ekle |
 | `PUT` | `/api/v1/gitlab-connections/:id` | Admin | Bağlantıyı güncelle |
 | `DELETE` | `/api/v1/gitlab-connections/:id` | Admin | Bağlantıyı sil |
-| `POST` | `/api/v1/gitlab-connections/test` | ✅ | Bağlantı test et |
-
-### GitLab İşlemleri
-
-| Metot | Endpoint | Auth | Açıklama |
-|--------|----------|------|----------|
-| `GET` | `/api/v1/gitlab/groups` | ✅ | Grupları listele |
-| `GET` | `/api/v1/gitlab/projects` | ✅ | Projeleri listele (sayfalanmış) |
-| `POST` | `/api/v1/gitlab/sync` | Admin | Tüm bağlantıları senkronize et |
-
-### Projeler
-
-| Metot | Endpoint | Auth | Açıklama |
-|--------|----------|------|----------|
-| `GET` | `/api/v1/projects` | ✅ | Projeleri listele (sayfalanmış) |
-| `GET` | `/api/v1/projects/:id` | ✅ | Proje detayı |
-| `GET` | `/api/v1/projects/:id/findings` | ✅ | Proje bulguları |
-| `GET` | `/api/v1/projects/:id/dependencies` | ✅ | Proje bağımlılıkları |
-| `GET` | `/api/v1/projects/:id/branches` | ✅ | Proje branch'leri |
-| `GET` | `/api/v1/projects/:id/scan-history` | ✅ | Tarama geçmişi |
-
-### Tarama
-
-| Metot | Endpoint | Auth | Açıklama |
-|--------|----------|------|----------|
-| `POST` | `/api/v1/scan/start` | Admin | Tarama başlat |
-| `GET` | `/api/v1/scan/jobs` | ✅ | Tarama geçmişi |
-| `GET` | `/api/v1/scan/jobs/:id` | ✅ | Tarama detayı |
-| `GET` | `/api/v1/findings` | ✅ | Tüm bulgular (filtrelenebilir) |
+| `POST` | `/api/v1/gitlab-connections/test` | Admin | Bağlantı test et |
 
 ### LLM Sağlayıcıları
 
 | Metot | Endpoint | Auth | Açıklama |
 |--------|----------|------|----------|
-| `GET` | `/api/v1/llm-providers` | ✅ | Sağlayıcıları listele |
+| `GET` | `/api/v1/llm-providers` | Admin | Sağlayıcıları listele |
+| `GET` | `/api/v1/llm-providers/:id` | Admin | Sağlayıcı detayı |
 | `POST` | `/api/v1/llm-providers` | Admin | Yeni sağlayıcı ekle |
 | `PUT` | `/api/v1/llm-providers/:id` | Admin | Sağlayıcıyı güncelle |
 | `DELETE` | `/api/v1/llm-providers/:id` | Admin | Sağlayıcıyı sil |
@@ -215,13 +238,14 @@ Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerek
 
 | Metot | Endpoint | Auth | Açıklama |
 |--------|----------|------|----------|
-| `GET` | `/api/v1/users` | Admin | Kullanıcıları listele |
-| `POST` | `/api/v1/users` | Admin | Kullanıcı oluştur |
-| `PUT` | `/api/v1/users/:id` | Admin | Kullanıcıyı güncelle |
-| `DELETE` | `/api/v1/users/:id` | Admin | Kullanıcıyı sil |
-| `PUT` | `/api/v1/users/:id/password` | Admin | Şifre sıfırlama |
-| `PUT` | `/api/v1/profile` | ✅ | Profil güncelle (kendi) |
-| `PUT` | `/api/v1/profile/password` | ✅ | Şifre değiştir (kendi) |
+| `GET` | `/api/v1/admin/users` | Admin | Kullanıcıları listele |
+| `GET` | `/api/v1/admin/users/:id` | Admin | Kullanıcı detayı |
+| `POST` | `/api/v1/admin/users` | Admin | Kullanıcı oluştur |
+| `PUT` | `/api/v1/admin/users/:id` | Admin | Kullanıcıyı güncelle |
+| `DELETE` | `/api/v1/admin/users/:id` | Admin | Kullanıcıyı sil |
+| `POST` | `/api/v1/admin/users/:id/reset-password` | Admin | Şifre sıfırlama |
+| `GET` | `/api/v1/admin/users/:id/projects` | Admin | Kullanıcıya atanan projeler |
+| `PUT` | `/api/v1/admin/users/:id/projects` | Admin | Proje atamalarını değiştir |
 
 ### Örnek Kullanım
 
@@ -229,37 +253,43 @@ Tüm API çağrıları `/api/v1/` ön eki ile yapılır. Kimlik doğrulama gerek
 # Giriş yap
 TOKEN=$(curl -s -X POST \
   -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"admin123"}' \
+  -d '{"username":"admin","password":"<şifreniz>"}' \
   http://localhost:8080/api/v1/auth/login | jq -r '.data.access_token')
 
 # Token ile istek
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/v1/stats
 
-# Projeleri listele (sayfa 1, 20 adet)
-curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/v1/projects?page=1&per_page=20"
+# Bulguları listele (sayfa 1, 20 adet)
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/v1/findings?page=1&per_page=20"
 ```
 
 ---
 
 ## ⚙️ Konfigürasyon
 
-Tüm konfigürasyon `.env` dosyası veya ortam değişkenleri ile yapılır.
+Tüm konfigürasyon `.env` dosyası veya ortam değişkenleri ile yapılır. GitLab ve LLM bağlantıları arayüzden tanımlanır.
 
 | Değişken | Varsayılan | Zorunlu | Açıklama |
 |----------|-----------|---------|----------|
-| `API_JWT_SECRET` | — | ✅ | JWT imzalama için rastgele anahtar |
+| `API_JWT_SECRET` | — | ✅ | JWT imzalama anahtarı (en az 32 karakter) |
+| `SECRETS_KEY` | — | ✅ | Saklanan GitLab token'larını ve LLM anahtarlarını şifreler (en az 32 karakter). Kaybolursa bu bilgiler okunamaz |
+| `POSTGRES_PASSWORD` | — | Compose | PostgreSQL şifresi |
 | `API_HOST` | `0.0.0.0` | — | API sunucu adresi |
 | `API_PORT` | `8080` | — | API sunucu portu |
 | `DB_TYPE` | `sqlite` | — | `sqlite` veya `postgres` |
 | `DB_DSN` | `./data/secman.db` | — | Veritabanı bağlantı dizesi |
-| `DEFAULT_USER` | `admin` | — | Varsayılan admin kullanıcı adı |
-| `DEFAULT_PASSWORD` | `admin123` | — | Varsayılan admin şifresi |
-| `GITLAB_URL` | `https://gitlab.com` | — | GitLab instance URL'si |
-| `GITLAB_TOKEN` | — | — | GitLab kişisel access token |
-| `LLM_ENABLED` | `false` | — | LLM analizini etkinleştir |
-| `LLM_ENDPOINT` | — | — | OpenAI uyumlu API endpoint |
-| `LLM_VERIFY_TLS` | `true` | — | LLM TLS doğrulaması |
-| `FRONTEND_URL` | `http://localhost:3000` | — | CORS için frontend origin |
+| `DEFAULT_USER` | `admin` | — | İlk admin kullanıcı adı |
+| `DEFAULT_PASSWORD` | — | İlk kurulum | Hiç admin yokken zorunlu (en az 8 karakter), sonrasında kullanılmaz |
+| `PROJECT_ACCESS` | `assigned` | — | `assigned`: kullanıcılar atanan projeleri görür. `all`: herkes her şeyi görür |
+| `FRONTEND_URL` | `https://localhost:3000` | — | CORS için frontend origin |
+| `COOKIE_SECURE` | `true` | — | Yalnızca localhost dışında düz HTTP kullanılacaksa `false` |
+| `TRUSTED_PROXIES` | boş | — | `X-Real-IP` header'ına güvenilen proxy adresleri |
+| `ALLOW_LOOPBACK_GITLAB` | `false` | — | Aynı makinedeki GitLab'a izin ver |
+| `OSV_ENABLED` | `false` | — | `true` ise bağımlılık adları ve sürümleri api.osv.dev'e gönderilir. `false` ise kısa, yerleşik bir liste kullanılır |
+| `SCAN_TIMEOUT` | `5m` | — | Bir branch taramasının süre sınırı |
+| `SCAN_MAX_REPO_SIZE` | `500` | — | Bir branch'ten okunan dosyaların toplam boyutu (MB) |
+| `HTTPS_PORT` | `3000` | — | Compose: arayüzün yayınlandığı port |
+| `PROXY_SUBNET_PREFIX` | `172.30.57` | — | Compose: iç ağ aralığı doluysa değiştirin |
 
 ---
 
@@ -316,12 +346,17 @@ Tüm arayüz, login sayfasındaki pixel art Wild West temasını kullanır.
 ## 🔒 Güvenlik
 
 - Şifreler bcrypt (cost 10) ile hash'lenir
-- JWT HMAC-SHA256 ile imzalanır
-- Refresh token'lar veritabanında saklanır, iptal edilebilir
-- RBAC: `admin` ve `user` rolleri
+- Başarısız girişler sınırlanır (15 dakikada kullanıcı ve adres başına 5, adres başına 30)
+- Access token yalnızca bellekte tutulur. Refresh token `HttpOnly`, `SameSite=Strict` cookie'dedir, her kullanımda değişir ve veritabanında yalnızca hash'i saklanır
+- Şifre sıfırlama, rol değişikliği ve kullanıcı silme oturumları hemen sonlandırır
+- RBAC: `admin` ve `user` rolleri, kullanıcı başına proje erişimi
+- GitLab token'ları ve LLM anahtarları AES-256-GCM ile şifrelenir
+- Taramada bulunan secret değerleri saklanmaz, maskelenir
+- Link-local ve cloud metadata adreslerine bağlanılmaz
+- nginx yalnızca HTTPS sunar, HSTS ve Content-Security-Policy uygular
 - CORS sadece `FRONTEND_URL` için yapılandırılır
 - Graceful shutdown (SIGINT/SIGTERM)
-- LLM isteğe bağlı TLS doğrulaması
+- LLM ve GitLab için TLS doğrulaması bağlantı bazında kapatılabilir (varsayılan: açık)
 
 ---
 
@@ -334,6 +369,7 @@ cd web
 npm install
 npm run dev      # Geliştirme sunucusu (Vite HMR)
 npm run build    # Üretim derlemesi
+npm run lint     # Lint
 npm run preview  # Derlenmiş sürümü önizle
 ```
 
@@ -345,17 +381,20 @@ go run ./cmd/secman
 
 # PostgreSQL ile (docker)
 docker compose up -d postgres
-DB_TYPE=postgres DB_DSN="postgresql://secman:secman123@localhost:5432/secman?sslmode=disable" go run ./cmd/secman
+DB_TYPE=postgres DB_DSN="postgresql://secman:<POSTGRES_PASSWORD>@localhost:5432/secman?sslmode=disable" go run ./cmd/secman
 ```
 
 ### Test
 
 ```bash
-# Backend testleri
+# Backend testleri (SQLite testleri CGO ister)
 go test ./...
 
-# Frontend (henüz yapılandırılmadıysa)
-cd web && npx vitest
+# API testlerini PostgreSQL'e karşı çalıştır
+TEST_POSTGRES_DSN="postgresql://secman:<POSTGRES_PASSWORD>@localhost:5432/secman?sslmode=disable" go test ./internal/api/
+
+# Frontend kontrolleri
+cd web && npm run build && npm run lint
 ```
 
 ---
@@ -370,7 +409,7 @@ cd web && npm install && npm run build && cd ..
 
 # 2. Ortam değişkenlerini ayarla (.env)
 # 3. Servisleri başlat
-docker compose up -d
+docker compose up -d --build
 
 # 4. Logları izle
 docker compose logs -f
@@ -383,9 +422,9 @@ docker compose down
 
 | Servis | Port | Açıklama |
 |--------|------|----------|
-| `secman-db` | 5432 | PostgreSQL 18 |
-| `secman-api` | 8080 | Go API sunucusu |
-| `secman-frontend` | 3000 | Nginx (derlenmiş frontend) |
+| `secman-db` | 127.0.0.1:5432 | PostgreSQL 18 |
+| `secman-api` | 127.0.0.1:8080 | Go API sunucusu |
+| `secman-frontend` | 3000 (HTTPS) | Nginx (derlenmiş frontend) |
 
 ### Container Yönetimi
 
@@ -396,8 +435,8 @@ docker compose restart
 # Veya tek tek
 docker restart secman-db secman-api secman-frontend
 
-# Sıfırdan başlat (volume'leri temizle)
-docker compose down -v && docker compose up -d
+# Sıfırdan başlat (DİKKAT: tüm verileri siler)
+docker compose down -v && docker compose up -d --build
 ```
 
 ---

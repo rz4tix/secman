@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/client';
 import { useToast } from '../components/Toast';
+import { useAuth } from '../contexts/AuthContext';
 import Pagination from '../components/Pagination';
 
 interface Project {
@@ -36,6 +37,7 @@ const statusBadge = (status: string) => {
 
 export default function Projects() {
   const navigate = useNavigate();
+  const isAdmin = useAuth().user?.role === 'admin';
   const [projects, setProjects] = useState<Project[]>([]);
   const [_loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState<Set<number>>(new Set());
@@ -166,13 +168,17 @@ export default function Projects() {
           <p>Discovered GitLab projects and their scan status</p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn-secondary" onClick={syncProjects} disabled={syncing}>
-            {syncing ? '⟳ Syncing...' : '⟳ Sync Projects'}
-          </button>
+          {isAdmin && (
+            <>
+              <button className="btn-secondary" onClick={syncProjects} disabled={syncing}>
+                {syncing ? '⟳ Syncing...' : '⟳ Sync Projects'}
+              </button>
 
-          <button className="btn-primary" onClick={triggerScanAll} disabled={scanningAll}>
-            {scanningAll ? '⟳ Scanning All...' : '🔍 Scan All'}
-          </button>
+              <button className="btn-primary" onClick={triggerScanAll} disabled={scanningAll}>
+                {scanningAll ? '⟳ Scanning All...' : '🔍 Scan All'}
+              </button>
+            </>
+          )}
 
           <button className="btn-secondary" onClick={() => load()}>↻ Refresh</button>
         </div>
@@ -197,13 +203,19 @@ export default function Projects() {
         <div className="empty-state">
           <div className="empty-icon">📦</div>
           <h3>No Projects Yet</h3>
-          <p>Click <strong>Sync Projects</strong> above to pull projects from your connected GitLab instance, or add a GitLab connection first.</p>
-          <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>
-            💡 Make sure your GitLab connection is configured in <strong>Settings → GitLab Connections</strong>.
-          </p>
-          <button className="btn-primary" onClick={syncProjects} disabled={syncing}>
-            {syncing ? 'Syncing...' : 'Sync Projects Now'}
-          </button>
+          {isAdmin ? (
+            <>
+              <p>Click <strong>Sync Projects</strong> above to pull projects from your connected GitLab instance, or add a GitLab connection first.</p>
+              <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>
+                💡 Make sure your GitLab connection is configured in <strong>Settings → GitLab Connections</strong>.
+              </p>
+              <button className="btn-primary" onClick={syncProjects} disabled={syncing}>
+                {syncing ? 'Syncing...' : 'Sync Projects Now'}
+              </button>
+            </>
+          ) : (
+            <p>You see a project once an administrator gives you access to it.</p>
+          )}
         </div>
       ) : (
         <>
@@ -212,7 +224,7 @@ export default function Projects() {
             {projects.filter(p => p.scan_status === 'completed').length} completed,
             {' '}{projects.filter(p => p.scan_status === 'scanning' || p.scan_status === 'pending').length} in progress,
             {' '}{projects.filter(p => p.scan_status === 'failed').length} failed
-            {projects.some(p => p.scan_status === 'scanning' || p.scan_status === 'pending') && (
+            {isAdmin && projects.some(p => p.scan_status === 'scanning' || p.scan_status === 'pending') && (
               <button
                 onClick={() => cancelScan(0)}
                 style={{
@@ -233,7 +245,7 @@ export default function Projects() {
                   <th>Branch</th>
                   <th>Status</th>
                   <th>Last Scanned</th>
-                  <th>Actions</th>
+                  {isAdmin && <th>Actions</th>}
                 </tr>
               </thead>
               <tbody>
@@ -250,28 +262,30 @@ export default function Projects() {
                     <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                       {p.last_scanned_at ? new Date(p.last_scanned_at).toLocaleString() : 'Never'}
                     </td>
-                    <td className="cell-actions">
-                      <button
-                        className="btn-sm btn-edit"
-                        onClick={() => triggerScan(p.id)}
-                        disabled={scanning.has(p.id) || p.scan_status === 'scanning' || p.scan_status === 'pending'}
-                      >
-                        {scanning.has(p.id) ? '...' : p.scan_status === 'scanning' || p.scan_status === 'pending' ? 'Scanning' : 'Scan'}
-                      </button>
-                      {(p.scan_status === 'scanning' || p.scan_status === 'pending') && (
+                    {isAdmin && (
+                      <td className="cell-actions">
                         <button
-                          className="btn-sm"
-                          onClick={() => cancelScan(p.id)}
-                          disabled={cancelling.has(p.id)}
-                          style={{
-                            marginLeft: 6, background: 'rgba(160,120,200,0.15)', color: '#a078c8',
-                            border: '1px solid rgba(160,120,200,0.3)'
-                          }}
+                          className="btn-sm btn-edit"
+                          onClick={() => triggerScan(p.id)}
+                          disabled={scanning.has(p.id) || p.scan_status === 'scanning' || p.scan_status === 'pending'}
                         >
-                          {cancelling.has(p.id) ? '...' : 'Cancel'}
+                          {scanning.has(p.id) ? '...' : p.scan_status === 'scanning' || p.scan_status === 'pending' ? 'Scanning' : 'Scan'}
                         </button>
-                      )}
-                    </td>
+                        {(p.scan_status === 'scanning' || p.scan_status === 'pending') && (
+                          <button
+                            className="btn-sm"
+                            onClick={() => cancelScan(p.id)}
+                            disabled={cancelling.has(p.id)}
+                            style={{
+                              marginLeft: 6, background: 'rgba(160,120,200,0.15)', color: '#a078c8',
+                              border: '1px solid rgba(160,120,200,0.3)'
+                            }}
+                          >
+                            {cancelling.has(p.id) ? '...' : 'Cancel'}
+                          </button>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

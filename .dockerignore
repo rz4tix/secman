@@ -1,0 +1,14 @@
+# Keep secrets, local data and files the API build does not need out of the
+# build context.
+.git
+.env
+.env.*
+tls/
+data/
+web/
+nginx/
+memory-bank/
+.clinerules/
+*.md
+*.db
+*.log
