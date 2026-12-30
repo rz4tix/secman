@@ -48,6 +48,16 @@ const (
 	ScanTypeExternalSource = "external_source"
 )
 
+// What a finished scan could tell about a project. Only a completed scan
+// without findings means that nothing was found.
+const (
+	OutcomeCompleted    = "completed"
+	OutcomePartial      = "partial"       // some files or lookups failed
+	OutcomeNoManifests  = "no_manifests"  // no supported dependency files
+	OutcomeSkippedEmpty = "skipped_empty" // the repository has no files
+	OutcomeFailed       = "failed"
+)
+
 // Repository represents the scanning state of a repository.
 type Repository struct {
 	ID            int64      `json:"id" db:"id"`

@@ -149,6 +149,39 @@ func (db *DB) RunMigrations() error {
 			name: "026_redact_external_sources",
 			run:  redactExternalSources,
 		},
+		{
+			name: "027_add_outcome_to_scan_jobs",
+			sql:  addColumn(db.Type, "scan_jobs", "outcome TEXT NOT NULL DEFAULT ''"),
+		},
+		{
+			name: "028_add_commit_sha_to_scan_jobs",
+			sql:  addColumn(db.Type, "scan_jobs", "commit_sha TEXT NOT NULL DEFAULT ''"),
+		},
+		{
+			name: "029_mark_incomplete_scans",
+			sql:  markIncompleteScans,
+		},
+		{
+			// The older dependency_findings table is kept as it is.
+			name: "030_create_dependency_records",
+			run:  createDependencyRecords(db.Type),
+		},
+		{
+			name: "031_create_dependency_rules",
+			sql:  createDependencyRulesTable(db.Type),
+		},
+		{
+			name: "032_create_internal_packages",
+			sql:  createInternalPackagesTable(db.Type),
+		},
+		{
+			name: "033_create_dependency_settings",
+			sql:  createDependencySettingsTable,
+		},
+		{
+			name: "034_create_policy_audit",
+			sql:  createPolicyAuditTable(db.Type),
+		},
 	}
 
 	applied, err := db.appliedMigrations()

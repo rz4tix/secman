@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -74,6 +75,7 @@ type Project struct {
 	DefaultBranch     string `json:"default_branch"`
 	Description       string `json:"description"`
 	GroupID           int    `json:"namespace_id"`
+	EmptyRepo         bool   `json:"empty_repo"`
 }
 
 // FileInfo represents a file in the repository tree.
@@ -228,6 +230,45 @@ func refOrMain(ref string) string {
 		return "main"
 	}
 	return ref
+}
+
+// GetProject returns one project.
+func (c *Client) GetProject(projectID int) (*Project, error) {
+	data, err := c.get(fmt.Sprintf("/api/v4/projects/%d", projectID), nil)
+	if err != nil {
+		return nil, err
+	}
+	var project Project
+	if err := json.Unmarshal(data, &project); err != nil {
+		return nil, fmt.Errorf("failed to decode project: %w", err)
+	}
+	return &project, nil
+}
+
+var commitID = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
+
+// ResolveCommit returns the ID of the commit that a ref points to, so that
+// everything a scan reads comes from the same state of the repository.
+func (c *Client) ResolveCommit(projectID int, ref string) (string, error) {
+	ref = refOrMain(ref)
+	// Git allows neither as a name, and in a path they would mean something else.
+	if ref == "." || ref == ".." {
+		return "", fmt.Errorf("invalid ref")
+	}
+	data, err := c.get(fmt.Sprintf("/api/v4/projects/%d/repository/commits/%s", projectID, url.PathEscape(ref)), nil)
+	if err != nil {
+		return "", err
+	}
+	var commit struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(data, &commit); err != nil {
+		return "", fmt.Errorf("failed to decode commit: %w", err)
+	}
+	if !commitID.MatchString(commit.ID) {
+		return "", errors.New("GitLab did not return a commit ID")
+	}
+	return commit.ID, nil
 }
 
 // GetRepositoryTree lists the first page of one repository directory.

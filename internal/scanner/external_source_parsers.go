@@ -429,3 +429,53 @@ func (e *externalScan) gitlabCI(lines []string) {
 		e.commands(i+1, line, "A CI script")
 	}
 }
+
+var sourcePrefixes = []string{"git+", "git://", "git@", "ssh://", "http://", "https://", "github:", "gitlab:", "bitbucket:"}
+
+// npm also takes "user/repository" to mean a GitHub repository.
+var npmRepositoryShorthand = regexp.MustCompile(`^[A-Za-z0-9][\w.-]*/[\w.-]+(#.*)?$`)
+
+// installedFromSource reports whether a version names a repository or URL.
+func installedFromSource(ecosystem, version string) bool {
+	v := strings.ToLower(strings.TrimSpace(version))
+	for _, prefix := range sourcePrefixes {
+		if strings.HasPrefix(v, prefix) {
+			return true
+		}
+	}
+	return strings.Contains(v, "github.com/") || (ecosystem == "npm" && npmRepositoryShorthand.MatchString(v))
+}
+
+// extractXMLValue extracts the text content between XML tags like <tag>value</tag>.
+func extractXMLValue(line, tag string) string {
+	open := "<" + tag + ">"
+	start := strings.Index(line, open)
+	if start < 0 {
+		return ""
+	}
+	start += len(open)
+	end := strings.Index(line[start:], "</"+tag+">")
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(line[start : start+end])
+}
+
+// extractXMLAttr extracts an XML attribute value like Include="value".
+func extractXMLAttr(line, attr string) string {
+	search := attr + "=\""
+	start := strings.Index(line, search)
+	if start < 0 {
+		search = attr + "='"
+		start = strings.Index(line, search)
+	}
+	if start < 0 {
+		return ""
+	}
+	start += len(search)
+	endQuote := strings.IndexByte(line[start:], line[start-1])
+	if endQuote < 0 {
+		return ""
+	}
+	return line[start : start+endQuote]
+}
