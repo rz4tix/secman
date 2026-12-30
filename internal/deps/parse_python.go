@@ -186,11 +186,8 @@ func joinLines(lines []string) []logicalLine {
 			if start == 0 {
 				start = i + 1
 			}
-			// A requirement is never longer than this; the rest of a longer
-			// one is dropped and the line reported.
-			if pending.Len() <= maxRequirement {
-				pending.WriteString(strings.Trim(line, `\`))
-			}
+			// All of it is kept: a requirement may follow much padding.
+			pending.WriteString(strings.Trim(line, `\`))
 			continue
 		}
 		if comment {
@@ -950,16 +947,29 @@ func parseUVLock(p *parsing) {
 // uvArtifacts records where uv downloads the files of a package from, when that
 // is not the registry the entry names.
 func (p *parsing) uvArtifacts(d *Dependency, entry map[string]any) {
-	seen := map[string]bool{hostOf(d.SourceURL): true}
+	registry := hostOf(d.SourceURL)
+	seen := map[string]bool{}
 	for _, item := range append(slices.Clone(list(entry["wheels"])), entry["sdist"]) {
 		address := text(table(item)["url"])
 		if address == "" {
 			continue
 		}
 		address = sourceAddress(address)
-		if host := hostOf(address); !seen[host] && !officialAddress(EcosystemPip, address) {
-			seen[host] = true
-			addSource(d, address)
+		host := hostOf(address)
+		if host == registry || officialAddress(EcosystemPip, address) {
+			continue
+		}
+		// One address for each owner of a host is listed: those of one release
+		// differ in their file names only, but two owners are two sources.
+		parts := strings.SplitN(address, "/", 6)
+		key := strings.Join(parts[:min(len(parts), 5)], "/")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if !addSource(d, address) {
+			p.problem("%s is downloaded from too many addresses to list", d.Name)
+			return
 		}
 	}
 }

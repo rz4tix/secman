@@ -148,6 +148,9 @@ func tarballPackage(address string) (name, version string, ok bool) {
 	if err != nil {
 		return "", "", false
 	}
+	if strings.Count(u.Path, "/-/") > 1 {
+		return "", "", false
+	}
 	before, file, found := strings.Cut(u.Path, "/-/")
 	if !found {
 		// GitHub Packages: /download/@owner/name/version/hash
@@ -161,6 +164,10 @@ func tarballPackage(address string) (name, version string, ok bool) {
 	n := len(segments)
 	name = segments[n-1]
 	if name == "" {
+		return "", "", false
+	}
+	// The public registry has nothing in front of the name.
+	if officialAddress(EcosystemNPM, address) && n > 1 && (n > 2 || !strings.HasPrefix(segments[0], "@")) {
 		return "", "", false
 	}
 	// "name-1.2.3.tgz", which some registries put below the scope again.

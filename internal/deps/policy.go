@@ -344,7 +344,7 @@ func (p *Policy) trusted(host string) bool {
 
 // approvedExtra reports whether an additional source needs no attention.
 func (p *Policy) approvedExtra(d *Dependency, address string, projectID int64) bool {
-	return expectedDownload(d.Ecosystem, address) || p.trusted(hostOf(address)) || p.allows(d, address, projectID)
+	return expectedDownload(d, address) || p.trusted(hostOf(address)) || p.allows(d, address, projectID)
 }
 
 func (p *Policy) extrasApproved(d *Dependency, projectID int64) bool {
@@ -536,8 +536,6 @@ func (p *Policy) classify(d *Dependency, projectID int64) Verdict {
 		return verdict(Medium, CategoryDirectSource, "Installed in place of "+d.Replaces)
 	case d.PrivateScope:
 		return verdict(Low, CategoryUnknown, "Not checked: its scope has a private registry in this repository")
-	case d.OwnPackage && d.Ecosystem == EcosystemMaven:
-		return verdict(Info, CategoryLocal, "A module of this repository")
 	case d.OwnPackage && d.SourceURL == "":
 		return verdict(Low, CategoryUnknown, "Not checked: the repository itself defines a package of this name")
 	case d.Lookup == LookupNotFound:
@@ -570,7 +568,7 @@ func (p *Policy) Private(d Dependency) bool {
 		return true
 	}
 	for _, address := range d.ExtraSources {
-		if !expectedDownload(d.Ecosystem, address) {
+		if !expectedDownload(&d, address) {
 			return true
 		}
 	}

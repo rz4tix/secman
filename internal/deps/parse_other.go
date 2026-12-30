@@ -2,7 +2,6 @@ package deps
 
 import (
 	"encoding/json"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -446,15 +445,13 @@ type composerPackage struct {
 }
 
 // composerDownloads lists where Composer fetches a package from, in the form
-// rules are written for: the repository behind an address of the GitHub API.
+// rules are written for: the repository behind each address.
 func composerDownloads(pkg *composerPackage) []string {
 	var addresses []string
 	for _, raw := range []string{pkg.Source.URL, pkg.Dist.URL} {
 		address := sourceAddress(raw)
-		if u, err := url.Parse(address); err == nil && u.Hostname() == "api.github.com" {
-			if parts := strings.Split(strings.Trim(u.Path, "/"), "/"); len(parts) >= 3 && parts[0] == "repos" {
-				address = "https://github.com/" + parts[1] + "/" + parts[2]
-			}
+		if repo, ok := codeRepository(address); ok {
+			address = repo
 		}
 		if address != "" && !slices.Contains(addresses, address) {
 			addresses = append(addresses, address)
@@ -464,16 +461,13 @@ func composerDownloads(pkg *composerPackage) []string {
 }
 
 // unlikePackagist returns the download address that a package from Packagist
-// would not have, or "": one away from the code hosts, or a second GitHub
+// would not have, or "": one away from the code hosts, or one of a second
 // repository.
 func unlikePackagist(addresses []string) string {
 	first := ""
 	for _, address := range addresses {
-		if !expectedDownload(EcosystemComposer, address) {
+		if !slices.Contains(codeHosts, hostOf(address)) && !officialAddress(EcosystemComposer, address) {
 			return address
-		}
-		if hostOf(address) != "github.com" {
-			continue
 		}
 		if first == "" {
 			first = repository(address)
@@ -482,6 +476,18 @@ func unlikePackagist(addresses []string) string {
 		}
 	}
 	return ""
+}
+
+// vendorsOwn reports whether every download is from the account that has the
+// name of the package's vendor, which nobody else can publish to.
+func vendorsOwn(name string, addresses []string) bool {
+	vendor, _, _ := strings.Cut(strings.ToLower(name), "/")
+	for _, address := range addresses {
+		if parts := strings.Split(repository(address), "/"); len(parts) < 3 || parts[1] != vendor {
+			return false
+		}
+	}
+	return true
 }
 
 func parseComposerLock(p *parsing) {
@@ -516,6 +522,11 @@ func parseComposerLock(p *parsing) {
 					d.Note = "the lockfile names Packagist but downloads from somewhere else"
 				} else {
 					d.public = true
+					// composer.lock cannot show that a repository of another
+					// account belongs to this package.
+					if !vendorsOwn(d.Name, downloads) {
+						d.Lookup = LookupUnknown
+					}
 				}
 			case notify != "":
 				d.SourceURL = sourceAddress("https://" + notify)

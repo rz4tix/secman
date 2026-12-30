@@ -150,11 +150,17 @@ func Resolve(results []Result) []Dependency {
 	return dependencies
 }
 
-// addSource adds a further place a dependency may be fetched from.
-func addSource(d *Dependency, address string) {
-	if address != "" && address != d.SourceURL && !slices.Contains(d.ExtraSources, address) && len(d.ExtraSources) < 20 {
-		d.ExtraSources = append(slices.Clip(d.ExtraSources), address)
+// addSource adds a further place a dependency may be fetched from. It reports
+// false when there are too many to list.
+func addSource(d *Dependency, address string) bool {
+	if address == "" || address == d.SourceURL || slices.Contains(d.ExtraSources, address) {
+		return true
 	}
+	if len(d.ExtraSources) >= 20 {
+		return false
+	}
+	d.ExtraSources = append(slices.Clip(d.ExtraSources), address)
+	return true
 }
 
 // applyRegistries gives a registry dependency the source that the settings
@@ -330,7 +336,7 @@ func repository(address string) string {
 	if err != nil || u.Hostname() == "" {
 		return address
 	}
-	return strings.ToLower(u.Hostname() + "/" + strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git"))
+	return strings.ToLower(hostPort(u) + "/" + strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git"))
 }
 
 // mergeInto adds what was installed to a declaration. It reports false, and
@@ -360,6 +366,10 @@ func mergeInto(d *Dependency, installed Dependency) bool {
 		if repository(d.SourceURL) != repository(installed.SourceURL) || (d.Pinned && d.GitRef != installed.GitRef) {
 			return false
 		}
+		// What is fetched without protection must stay visible.
+		if insecureAddress(installed.SourceURL) {
+			d.SourceURL = installed.SourceURL
+		}
 		if installed.Pinned && !d.Pinned {
 			d.GitRef, d.Pinned = installed.GitRef, true
 		}
@@ -369,7 +379,10 @@ func mergeInto(d *Dependency, installed Dependency) bool {
 		}
 	case (d.SourceType == SourcePath || d.SourceType == SourceWorkspace) &&
 		(installed.SourceType == SourcePath || installed.SourceType == SourceWorkspace):
-		if d.SourceURL != "" && installed.SourceURL != "" && d.SourceURL != installed.SourceURL {
+		switch {
+		case d.SourceURL == "": // "workspace:*" names no folder; the lockfile does
+			d.SourceType, d.SourceURL, d.OutsideRepo = installed.SourceType, installed.SourceURL, installed.OutsideRepo
+		case d.SourceURL != installed.SourceURL || d.OutsideRepo != installed.OutsideRepo:
 			return false
 		}
 	default:
@@ -377,6 +390,13 @@ func mergeInto(d *Dependency, installed Dependency) bool {
 	}
 	if installed.Version != "" {
 		d.Version = installed.Version
+	}
+	// What the lockfile entry showed about the download stays.
+	if installed.Replaces != "" {
+		d.Replaces, d.Note = installed.Replaces, installed.Note
+	}
+	if installed.Lookup != "" {
+		d.Lookup = installed.Lookup
 	}
 	return true
 }

@@ -111,6 +111,7 @@ func sourceAddress(raw string) string {
 	u.Fragment = ""
 	u.RawFragment = ""
 	u.Scheme = strings.ToLower(u.Scheme)
+	removeDotSegments(u)
 	if u.Host != "" {
 		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 		if strings.Contains(host, ":") {
@@ -122,6 +123,54 @@ func sourceAddress(raw string) string {
 		u.Host = host
 	}
 	return bounded(redact.Text(u.String()), maxAddress)
+}
+
+// removeDotSegments resolves "." and ".." as clients do before they ask, so
+// that an address cannot read as one thing and fetch another.
+func removeDotSegments(u *url.URL) {
+	dots := func(segment string) bool { return segment == "." || segment == ".." }
+	if slices.ContainsFunc(strings.Split(u.Path, "/"), dots) {
+		u.Path, u.RawPath = path.Clean("/"+u.Path), ""
+	}
+}
+
+// codeRepository turns an address that a code host serves a repository from,
+// such as that of an archive, into the address of the repository.
+func codeRepository(address string) (string, bool) {
+	u, err := url.Parse(address)
+	if err != nil {
+		return "", false
+	}
+	host, parts := u.Hostname(), strings.Split(strings.Trim(u.Path, "/"), "/")
+	switch host {
+	case "api.github.com":
+		if len(parts) < 3 || parts[0] != "repos" {
+			return "", false
+		}
+		host, parts = "github.com", parts[1:3]
+	case "github.com", "codeload.github.com", "bitbucket.org":
+		if len(parts) < 2 {
+			return "", false
+		}
+		if host == "codeload.github.com" {
+			host = "github.com"
+		}
+		parts = parts[:2]
+	case "gitlab.com":
+		// "/api/v4/projects/group%2Fproject/repository/archive.zip"
+		if len(parts) > 4 && parts[0] == "api" && parts[2] == "projects" {
+			parts = parts[3:]
+			parts = parts[:max(slices.Index(parts, "repository"), 0)]
+		} else if i := slices.Index(parts, "-"); i >= 0 {
+			parts = parts[:i]
+		}
+		if len(parts) < 2 {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	return "https://" + host + "/" + strings.TrimSuffix(strings.Join(parts, "/"), ".git"), true
 }
 
 // hostOf returns the host of an address, or "" when it has none. The host is
@@ -171,12 +220,16 @@ func officialAddress(ecosystem, address string) bool {
 // Hosts that keep source repositories.
 var codeHosts = []string{"github.com", "gitlab.com", "bitbucket.org"}
 
-// expectedDownload reports whether an address is one a package manager normally
-// downloads from for the public registry. Packagist keeps no files itself: its
-// packages come from the code hosts.
-func expectedDownload(ecosystem, address string) bool {
-	return officialAddress(ecosystem, address) ||
-		(ecosystem == EcosystemComposer && slices.Contains(codeHosts, hostOf(address)))
+// expectedDownload reports whether a package manager normally downloads this
+// dependency from an address. Packagist keeps no files itself, so its packages,
+// and only those, come from the code hosts.
+func expectedDownload(d *Dependency, address string) bool {
+	if officialAddress(d.Ecosystem, address) {
+		return true
+	}
+	packagist := d.Ecosystem == EcosystemComposer && d.SourceType == SourceRegistry &&
+		(d.SourceURL == "" || officialAddress(d.Ecosystem, d.SourceURL))
+	return packagist && slices.Contains(codeHosts, hostOf(address))
 }
 
 // insecureAddress reports whether fetching the address is not protected
@@ -262,6 +315,7 @@ func archiveSource(address string) (repository, ref string, ok bool) {
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
 		return "", "", false
 	}
+	removeDotSegments(u)
 	host := strings.ToLower(u.Hostname())
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	switch {

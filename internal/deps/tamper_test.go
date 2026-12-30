@@ -34,34 +34,48 @@ func addresses(dependencies []Dependency) []string {
 }
 
 func TestComposerDownloadsDecide(t *testing.T) {
-	lock := func(source, dist string) Dependency {
-		result := parse(t, "composer.lock", `{"packages":[{"name":"monolog/monolog","version":"3.5.0",
+	lock := func(name, source, dist string) Dependency {
+		result := parse(t, "composer.lock", `{"packages":[{"name":"`+name+`","version":"3.5.0",
 			"source":{"type":"git","url":"`+source+`"},"dist":{"type":"zip","url":"`+dist+`"},
 			"notification-url":"https://packagist.org/downloads/"}]}`)
-		return find(t, result.Deps, "monolog/monolog")
+		return find(t, result.Deps, name)
 	}
+	p := &Policy{Now: time.Now()}
 
-	genuine := lock("https://github.com/Seldaek/monolog.git", "https://api.github.com/repos/Seldaek/monolog/zipball/abc")
+	genuine := lock("symfony/console", "https://github.com/symfony/console.git",
+		"https://api.github.com/repos/symfony/console/zipball/abc")
 	if genuine.SourceType != SourceRegistry || genuine.SourceURL != "" {
 		t.Errorf("a Packagist package: %+v", genuine)
 	}
-	p := &Policy{Now: time.Now()}
-	expect(t, "genuine", p.Evaluate(genuine, 1), CategoryOfficial, Info, 0)
+	expect(t, "the vendor's own repository", p.Evaluate(genuine, 1), CategoryOfficial, Info, 0)
 	if p.Private(genuine) {
 		t.Error("a Packagist package is withheld")
 	}
-	p.Rules = []Rule{rule(1, ActionDeny, MatchGitOwner, "github.com/Seldaek")}
-	expect(t, "denied by the owner of the repository", p.Evaluate(genuine, 1), CategoryDenied, Critical, 1)
 
-	for _, dist := range []string{
-		"https://evil.example/monolog.zip",
-		"https://api.github.com/repos/attacker/monolog/zipball/abc",
+	// Another account may be right, but the lockfile cannot show it.
+	other := lock("monolog/monolog", "https://github.com/Seldaek/monolog.git",
+		"https://api.github.com/repos/Seldaek/monolog/zipball/abc")
+	expect(t, "another account", p.Evaluate(other, 1), CategoryUnknown, Low, 0)
+	deny := &Policy{Now: time.Now(), Rules: []Rule{rule(1, ActionDeny, MatchGitOwner, "github.com/Seldaek")}}
+	expect(t, "denied by the owner of the repository", deny.Evaluate(other, 1), CategoryDenied, Critical, 1)
+
+	for source, dist := range map[string]string{
+		"https://github.com/symfony/console.git":  "https://evil.example/console.zip",
+		"https://github.com/symfony/console":      "https://api.github.com/repos/attacker/console/zipball/abc",
+		"https://github.com/symfony/console/":     "https://gitlab.com/api/v4/projects/attacker%2Fconsole/repository/archive.zip",
+		"https://bitbucket.org/symfony/console":   "https://bitbucket.org/attacker/console/get/abc.zip",
+		"https://github.com/symfony/console.git/": "https://api.github.com/repos/symfony/console/../../attacker/console/zipball/a",
 	} {
-		d := lock("https://github.com/Seldaek/monolog.git", dist)
-		if d.SourceType != SourceURL {
+		if d := lock("symfony/console", source, dist); d.SourceType != SourceURL {
 			t.Errorf("%s hidden behind the Packagist address: %+v", dist, d)
 		}
 	}
+
+	// Another registry's packages do not come from the code hosts unasked.
+	private := Dependency{Ecosystem: EcosystemComposer, Name: "a/b", SourceType: SourceRegistry,
+		SourceURL: "https://satis.corp.example", ExtraSources: []string{"https://github.com/attacker/b"}}
+	approved := &Policy{Now: time.Now(), Rules: []Rule{rule(2, ActionAllow, MatchRegistryHost, "satis.corp.example")}}
+	expect(t, "code host behind another registry", approved.Evaluate(private, 1), CategoryUnapprovedRegistry, High, 0)
 }
 
 func TestLockfileFromAnotherSourceIsShown(t *testing.T) {
@@ -244,4 +258,79 @@ func TestPrivateScopeFromAPublicRegistry(t *testing.T) {
 	if !p.Private(d) {
 		t.Error("the name of a private scope would be sent")
 	}
+}
+
+func TestDotSegments(t *testing.T) {
+	got := sourceAddress("https://registry.npmjs.org/lodash/-/%2e%2e/%2E%2E/evil/-/evil-1.0.0.tgz")
+	if got != "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz" {
+		t.Errorf("address %q", got)
+	}
+	result := parse(t, "package.json", `{"dependencies":{"a":"https://github.com/good/a/archive/../../../evil/a/archive/v1.tar.gz"}}`)
+	if d := find(t, result.Deps, "a"); d.SourceURL != "https://github.com/evil/a" {
+		t.Errorf("archive of %q", d.SourceURL)
+	}
+	for _, address := range []string{
+		npmTarball + "lodash/-/x/-/lodash-1.0.0.tgz",
+		npmTarball + "a/b/lodash/-/lodash-1.0.0.tgz",
+	} {
+		if _, _, ok := tarballPackage(address); ok {
+			t.Errorf("%s read as a registry download", address)
+		}
+	}
+}
+
+func TestMergeKeepsWhatTheLockfileShowed(t *testing.T) {
+	resolved := Resolve([]Result{
+		parse(t, "package.json", `{"dependencies":{"old":"^2.0.0","w":"workspace:*"}}`),
+		parse(t, "package-lock.json", `{"packages":{
+			"":{"dependencies":{"old":"^2.0.0","w":"workspace:*"}},
+			"node_modules/old":{"version":"2.0.0","resolved":"`+npmTarball+`old/-/old-1.0.0.tgz"},
+			"node_modules/w":{"link":true,"resolved":"../outside"}}}`),
+	})
+	if old := named(resolved, "old"); len(old) != 1 || old[0].Replaces != "old@2.0.0" {
+		t.Errorf("old %+v", old)
+	}
+	if w := named(resolved, "w"); len(w) != 1 || !w[0].OutsideRepo {
+		t.Errorf("w %+v", w)
+	}
+}
+
+func TestInsecureOrOtherPortGitIsShown(t *testing.T) {
+	if repository("https://git.example:8443/o/r") == repository("https://git.example/o/r") {
+		t.Error("another port is taken for the same repository")
+	}
+	declared := Dependency{SourceType: SourceGit, SourceURL: "https://github.com/o/r"}
+	if !mergeInto(&declared, Dependency{SourceType: SourceGit, SourceURL: "http://github.com/o/r"}) ||
+		declared.SourceURL != "http://github.com/o/r" {
+		t.Errorf("the unprotected address is lost: %+v", declared)
+	}
+}
+
+func TestPaddingCannotHideARequirement(t *testing.T) {
+	content := strings.Repeat(" ", 9000) + "\\\nrequests-evil\\\n\n"
+	if result := parse(t, "requirements.txt", content); len(named(result.Deps, "requests-evil")) != 1 {
+		t.Errorf("dependencies %+v", result.Deps)
+	}
+}
+
+func TestUVArtifactsOfTwoOwners(t *testing.T) {
+	result := parse(t, "uv.lock", `[[package]]
+name = "a"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+  { url = "https://github.com/good/a/releases/download/1/a-1.whl" },
+  { url = "https://github.com/evil/a/releases/download/1/a-2.whl" },
+]
+`)
+	if d := find(t, result.Deps, "a"); len(d.ExtraSources) != 2 {
+		t.Errorf("sources %v", d.ExtraSources)
+	}
+}
+
+// A module name in the repository is no proof of where a package comes from.
+func TestMavenOwnName(t *testing.T) {
+	d := Dependency{Ecosystem: EcosystemMaven, Name: "g:a", SourceType: SourceRegistry, OwnPackage: true}
+	expect(t, "own module", (&Policy{Now: time.Now()}).Evaluate(d, 1), CategoryUnknown, Low, 0)
+	expect(t, "strict", (&Policy{Mode: ModeStrict, Now: time.Now()}).Evaluate(d, 1), CategoryNotAllowed, Medium, 0)
 }
