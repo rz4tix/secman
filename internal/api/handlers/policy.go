@@ -35,6 +35,9 @@ func NewPolicyHandler(db *database.DB) *PolicyHandler {
 // dependencies. It answers the request itself when that fails.
 func applyPolicyChange(w http.ResponseWriter, r *http.Request, store *deps.Store, action, detail string) bool {
 	userID, username := middleware.GetUserID(r), middleware.GetUsername(r)
+	// Free text, such as the reason of a rule, may quote an address with its
+	// password.
+	detail = deps.Redact(detail)
 	log.Printf("[Policy] %s by user %d: %q", action, userID, detail)
 	if err := store.Audit(userID, username, action, detail); err != nil {
 		log.Printf("[Policy] Error writing the audit log: %v", err)

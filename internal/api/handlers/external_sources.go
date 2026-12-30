@@ -128,12 +128,19 @@ func (h *ExternalSourceHandler) ListProjectFindings(w http.ResponseWriter, r *ht
 }
 
 // Spreadsheets run a cell starting with one of these as a formula, and the
-// values come from repository files.
+// values come from repository files. Where the list separator is ";" or a file
+// is read as tab-separated, a cell also starts after those within a value.
 func csvText(s string) string {
-	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
-		return "'" + s
+	var b strings.Builder
+	start := true
+	for _, r := range s {
+		if start && strings.ContainsRune("=+-@\t\r", r) {
+			b.WriteByte('\'')
+		}
+		b.WriteRune(r)
+		start = strings.ContainsRune(";\t\r\n", r)
 	}
-	return s
+	return b.String()
 }
 
 // ExportCSV handles GET /api/v1/external-source/export

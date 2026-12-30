@@ -378,9 +378,10 @@ func (p *parsing) requirement(text string, line int, scope string, direct bool) 
 		if i := strings.IndexByte(token, '['); i > 0 && !strings.Contains(token, "://") {
 			token = token[:i] // "./folder[extra]"
 		}
-		bare, fragment, _ := strings.Cut(token, "#")
+		_, fragment, _ := strings.Cut(token, "#")
 		if d.Name = eggName(fragment); d.Name == "" {
-			d.Name = lastSegment(bare)
+			// The whole of it: a "#" may stand inside a password.
+			d.Name = lastSegment(token)
 		}
 		d.Spec = token
 		p.pythonAddress(&d, token)
@@ -431,6 +432,14 @@ func refSeparator(address string) int {
 func (p *parsing) pythonAddress(d *Dependency, address string) {
 	bare, _, _ := strings.Cut(address, "#")
 	lower := strings.ToLower(bare)
+	// Cut at "@" or "#", such a password would leave pieces of itself.
+	if passwordSpills(address) {
+		d.SourceType, d.SourceURL = SourceURL, unreadableAddress
+		if strings.HasPrefix(lower, "git+") {
+			d.SourceType = SourceGit
+		}
+		return
+	}
 	switch {
 	case strings.HasPrefix(lower, "git+"), strings.HasPrefix(lower, "git://"), strings.HasPrefix(lower, "git@"):
 		ref := ""
@@ -935,6 +944,9 @@ func parseUVLock(p *parsing) {
 		case text(source["git"]) != "":
 			// "…?rev=main#<commit>"
 			repository, commit, _ := strings.Cut(text(source["git"]), "#")
+			if passwordSpills(text(source["git"])) {
+				repository, commit = unreadableAddress, ""
+			}
 			setGit(&d, sourceAddress(repository), bounded(cleanSpec(commit), 128))
 		case text(source["url"]) != "":
 			d.SourceType, d.SourceURL = SourceURL, sourceAddress(text(source["url"]))

@@ -72,10 +72,61 @@ var anyUserinfo = regexp.MustCompile(`(://[/\\]*)[^/\s'"?#]*@`)
 var shortUserinfo = regexp.MustCompile(`((?i:https?):[/\\]*)[^/\s'"?#]+@`)
 
 // A password with "/", "?" or "#" in it ends the authority early, so that the
-// user name reads as a host and the start of the password as its port. A port
-// made of digits is taken for a port.
+// user name reads as a host and the start of the password as its port.
 var spilledPassword = regexp.MustCompile(`((?i:https?):[/\\]*|:[/\\]{2,})` +
 	`(?:[^/\\\s'"?#@:\[\]]*:[0-9]*[^0-9/\\?#\s'"@]|[^/\\\s'"?#@:\[\]]{2,}:[/?#])[^\s'"]*@`)
+
+// The same after a user name that is an e-mail address, in a web address. It is
+// removed first, or the part up to its "@" would pass for the whole user.
+var emailSpilledPassword = regexp.MustCompile(`((?i:https?):[/\\]*)[^/\\\s'"?#:\[\]]*@[^/\\\s'"?#@:\[\]]*:` +
+	`(?:[0-9]*[^0-9/\\?#\s'"@]|[/?#])[^\s'"]*@`)
+
+// A password that starts with digits reads as a port. What follows its "@" looks
+// like a host, which a ref or a version in a path does not.
+var digitSpilledPassword = regexp.MustCompile(`((?i:https?):[/\\]*)(?:[^/\\\s'"?#:\[\]]*@)?[^/\\\s'"?#@:\[\]]*:[0-9]+` +
+	`(?:/[^\s'"]*[^/\s'"]|[?#][^\s'"]*)@` +
+	`((?:(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?::[0-9]+)?(?:[/?#\s'"]|$))`)
+
+// startsWithMatch reports whether s begins with what the pattern describes.
+func startsWithMatch(pattern *regexp.Regexp, s string) bool {
+	found := pattern.FindStringIndex(s)
+	return found != nil && found[0] == 0
+}
+
+// spills reports whether the host part of "scheme://rest" is cut short by a
+// password with "/", "?" or "#" in it, so that pieces of the password would be
+// read as a host, a port or a path.
+func spills(scheme, rest string) bool {
+	web := scheme == "http" || scheme == "https"
+	if web && startsWithMatch(digitSpilledPassword, scheme+"://"+rest) {
+		return true
+	}
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	// A user name may hold an "@", so what follows one is read like the start.
+	at := strings.LastIndexByte(rest[:end], '@')
+	host := rest[at+1:]
+	// The query and fragment of a Git address may hold an "@" of their own, as
+	// a tag does.
+	if i := strings.IndexAny(host, "?#"); at >= 0 && !web && i >= 0 {
+		host = host[:i]
+	}
+	return startsWithMatch(spilledPassword, "://"+host)
+}
+
+// passwordSpills reports whether a web address holds a password that ends its
+// host part early. Cut apart at a ref or a fragment, such an address would keep
+// pieces of the password.
+func passwordSpills(address string) bool {
+	scheme, rest, found := strings.Cut(strings.TrimSpace(address), "://")
+	scheme = strings.ToLower(scheme[strings.LastIndexByte(scheme, '+')+1:])
+	return found && (scheme == "http" || scheme == "https") && spills(scheme, strings.TrimLeft(rest, `/\`))
+}
+
+// Redact removes credentials from free text, such as what is written to a log.
+func Redact(s string) string { return withoutCredentials(s) }
 
 // cleanSpec removes credentials from a value before it is kept, and cuts it.
 func cleanSpec(s string) string {
@@ -83,7 +134,11 @@ func cleanSpec(s string) string {
 }
 
 func withoutCredentials(s string) string {
-	s = redact.Text(strings.TrimSpace(s))
+	// These go first: what stands before the first "@" would pass for the whole
+	// user, and the rest of the password would stay.
+	s = emailSpilledPassword.ReplaceAllString(strings.TrimSpace(s), "${1}[redacted]@")
+	s = digitSpilledPassword.ReplaceAllString(s, "${1}[redacted]@${2}")
+	s = redact.Text(s)
 	s = anyUserinfo.ReplaceAllString(s, "${1}[redacted]@")
 	s = shortUserinfo.ReplaceAllString(s, "${1}[redacted]@")
 	s = spilledPassword.ReplaceAllString(s, "${1}[redacted]@")
@@ -147,10 +202,16 @@ func sourceAddress(raw string) string {
 	if strings.Contains(authority, `\`) {
 		return unreadableAddress
 	}
-	// Without a user before the host, an "@" further on may end a password that
-	// holds "/", "?" or "#".
-	spilled := spilledPassword.FindStringIndex("://" + rest)
-	if !strings.Contains(authority, "@") && spilled != nil && spilled[0] == 0 {
+	// Git takes everything up to the first "/" for the host, "?" and "#"
+	// included, so an "@" after one of them names another host than the one that
+	// would be shown.
+	if !web {
+		first, _, _ := strings.Cut(rest, "/")
+		if i := strings.IndexAny(first, "?#"); i >= 0 && strings.Contains(first[i:], "@") {
+			return unreadableAddress
+		}
+	}
+	if spills(scheme, rest) {
 		return unreadableAddress
 	}
 	authority = authority[strings.LastIndexByte(authority, '@')+1:]
@@ -430,6 +491,10 @@ func gitSource(spec string) (address, ref string, ok bool) {
 		(strings.HasSuffix(beforeQuery(lower), ".git") || strings.HasPrefix(fragment, "commit=")):
 	default:
 		return "", "", false
+	}
+	// Cut at "#", a password with that sign would leave pieces in both parts.
+	if passwordSpills(spec) {
+		return unreadableAddress, "", true
 	}
 	return sourceAddress(base), gitRef(fragment), true
 }

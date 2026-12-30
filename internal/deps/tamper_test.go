@@ -517,6 +517,52 @@ func TestIncludesBeyondTheLimitAreReported(t *testing.T) {
 	}
 }
 
+// A password that breaks an address apart is not kept, neither whole nor in
+// pieces.
+func TestBrokenPasswordsAreNotKept(t *testing.T) {
+	for _, address := range []string{
+		"https://john@corp.example:pa/s3cret@h.example/x",
+		"https://john@corp.example:/s3cret@h.example/x",
+		"https://john@corp.example:12/s3cret@h.example/x",
+		"https://user:2024/s3cret@h.example/x",
+		"git+https://user:2024?s3cret@h.example/x",
+	} {
+		if got := sourceAddress(address); strings.Contains(got, "s3cret") {
+			t.Errorf("%q kept the password: %q", address, got)
+		}
+		if got := cleanSpec(address); strings.Contains(got, "s3cret") {
+			t.Errorf("spec of %q keeps the password: %q", address, got)
+		}
+	}
+	// The ref and the fragment are cut off only after the whole was looked at.
+	for _, file := range [][2]string{
+		{"requirements.txt", "git+https://user:/s3cret@h.example/repo\n"},
+		{"requirements.txt", "git+https://user:s3cret#x@h.example/repo\n"},
+		{"package.json", `{"dependencies":{"x":"git+https://user:#s3cret@h.example/repo.git"}}`},
+	} {
+		for _, d := range parse(t, file[0], file[1]).Deps {
+			kept := strings.Join([]string{d.Name, d.Spec, d.SourceURL, d.GitRef}, " ")
+			if strings.Contains(kept, "s3cret") || d.SourceURL != unreadableAddress {
+				t.Errorf("%q kept as %q", file[1], kept)
+			}
+		}
+	}
+}
+
+// Git reads everything up to the first "/" as the host, so these go to
+// evil.example and must not be shown as github.com.
+func TestGitHostIsNotCutAtAQuery(t *testing.T) {
+	for _, address := range []string{
+		"ssh://git@github.com:good?x@evil.example/o/r",
+		"ssh://git@github.com:good#x@evil.example/o/r",
+		"git://github.com?x@evil.example/o/r",
+	} {
+		if got := sourceAddress(address); got != unreadableAddress {
+			t.Errorf("%q read as %q", address, got)
+		}
+	}
+}
+
 // Dot segments on a Git or SSH server do not hide the host from a deny rule.
 func TestDenySeesHostBehindDotSegments(t *testing.T) {
 	d := registryDependency("x")

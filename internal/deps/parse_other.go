@@ -98,6 +98,9 @@ func parseCargoLock(p *parsing) {
 		switch kind {
 		case "git":
 			repository, commit, _ := strings.Cut(address, "#")
+			if passwordSpills(address) {
+				repository, commit = unreadableAddress, ""
+			}
 			setGit(&d, sourceAddress(repository), bounded(cleanSpec(commit), 128))
 		case "registry", "sparse":
 			if registry := sourceAddress(address); cratesIO(registry) {
