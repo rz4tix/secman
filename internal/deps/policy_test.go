@@ -213,6 +213,7 @@ func TestRuleValidation(t *testing.T) {
 		rule(0, ActionAllow, MatchRegistryHost, "https://repo.example.com/"),
 		rule(0, ActionAllow, MatchURLPrefix, "https://user:pw@repo.example.com/"),
 		rule(0, ActionAllow, MatchGitOwner, "github.com"),
+		rule(0, ActionDeny, MatchGitOwner, "github.com/my%20org"),
 		rule(0, ActionAllow, MatchPackageGlob, "*"),
 		rule(0, ActionDeny, MatchAdvisory, "MAL-2024-1"),
 		rule(0, ActionAllow, MatchAdvisory, "MAL-2024-1"),

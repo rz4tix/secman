@@ -132,7 +132,8 @@ func (r *Rule) Normalize(now time.Time) error {
 		}
 	case MatchGitOwner:
 		parts := strings.Split(strings.Trim(r.Value, "/"), "/")
-		if strings.ContainsAny(r.Value, "@?#:* ") || len(parts) < 2 || slices.Contains(parts, "") ||
+		// "%" too: addresses are compared decoded, so an encoded owner matches nothing.
+		if strings.ContainsAny(r.Value, "@?#:*% ") || len(parts) < 2 || slices.Contains(parts, "") ||
 			!hostName.MatchString(strings.ToLower(parts[0])) {
 			return errors.New("the value must be host/owner, such as github.com/myorg")
 		}

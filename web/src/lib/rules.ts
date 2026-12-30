@@ -38,19 +38,34 @@ export function allowBlocked(d: Dependency): string | null {
   return null;
 }
 
+// The owner as the server compares it, which is decoded, or '' when a rule
+// cannot name it: an encoded name in a rule would match nothing.
+function ownerName(folder: string) {
+  try {
+    const name = decodeURIComponent(folder);
+    return /[@?#:*% /\\]/.test(name) ? '' : name;
+  } catch {
+    return '';
+  }
+}
+
 // The host and first folder of an address a rule can name.
 function parseSource(address: string) {
   try {
     const url = new URL(address);
     if (!['http:', 'https:', 'ssh:', 'git:'].includes(url.protocol) || !url.hostname) return null;
     const folders = url.pathname.split('/').filter(Boolean);
-    return { host: url.hostname, owner: folders.length > 1 ? folders[0] : '' };
+    return { host: url.hostname, owner: folders.length > 1 ? ownerName(folders[0]) : '' };
   } catch {
     return null;
   }
 }
 
-/** What a rule about a finding could match, the narrowest first. */
+/**
+ * What a rule about a finding could match. The first is the one offered: to
+ * deny, the package; to allow, the address it came from, so that approving
+ * one source does not approve the same name from any other.
+ */
 export function choicesFor(d: Dependency, action: 'allow' | 'deny'): RuleChoice[] {
   // Only an exception for the advisory and the version lets a malicious package through.
   if (action === 'allow' && d.category === 'malicious') {
@@ -60,19 +75,22 @@ export function choicesFor(d: Dependency, action: 'allow' | 'deny'): RuleChoice[
     }));
   }
 
-  const choices: RuleChoice[] = [];
+  const reach = action === 'allow' ? ', from any source' : '';
   const named = { ecosystem: d.ecosystem, match_type: 'package_exact', value: d.name };
-  if (d.version) choices.push({ ...named, label: `This package at version ${d.version}`, version: d.version });
-  choices.push({ ...named, label: 'This package at every version', version: '' });
+  const byPackage: RuleChoice[] = [];
+  if (d.version) byPackage.push({ ...named, label: `This package at version ${d.version}${reach}`, version: d.version });
+  byPackage.push({ ...named, label: `This package at every version${reach}`, version: '' });
 
+  // The narrowest first.
+  const bySource: RuleChoice[] = [];
   const source = parseSource(d.source_url);
   if (source) {
-    const anywhere = { ecosystem: '', version: '' };
-    choices.push({ ...anywhere, label: `Everything from the host ${source.host}`, match_type: 'registry_host', value: source.host });
+    const any = { ecosystem: '', version: '' };
+    bySource.push({ ...any, label: 'This address and what is below it', match_type: 'url_prefix', value: d.source_url });
     if (source.owner) {
-      choices.push({ ...anywhere, label: `Every repository of ${source.owner} on ${source.host}`, match_type: 'git_owner', value: `${source.host}/${source.owner}` });
+      bySource.push({ ...any, label: `Every repository of ${source.owner} on ${source.host}`, match_type: 'git_owner', value: `${source.host}/${source.owner}` });
     }
-    choices.push({ ...anywhere, label: 'This address and what is below it', match_type: 'url_prefix', value: d.source_url });
+    bySource.push({ ...any, label: `Everything from the host ${source.host}`, match_type: 'registry_host', value: source.host });
   }
-  return choices;
+  return action === 'allow' ? [...bySource, ...byPackage] : [...byPackage, ...bySource];
 }

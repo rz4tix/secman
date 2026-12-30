@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import api from '../api/client';
 import { ECOSYSTEMS, MATCH_TYPES, errorMessage } from '../lib/format';
 import { draftOf, type RuleChoice, type RuleDraft } from '../lib/rules';
@@ -40,6 +40,7 @@ export default function RuleDialog({ title, initial, ruleID, projects, choices, 
   const [expires, setExpires] = useState(() => localTime(initial.expires_at));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const expiry = useRef<HTMLInputElement>(null);
   const change = (part: Partial<RuleDraft>) => setDraft((previous) => ({ ...previous, ...part }));
 
   const choose = (index: number) => {
@@ -51,6 +52,11 @@ export default function RuleDialog({ title, initial, ruleID, projects, choices, 
   const save = async () => {
     if (!draft.value.trim() || !draft.reason.trim()) {
       setError('Enter what the rule matches and why');
+      return;
+    }
+    // A half-typed date reads as empty, which would save a rule that never expires.
+    if (expiry.current?.validity.badInput) {
+      setError('Enter a complete expiry date and time, or clear the field');
       return;
     }
     setBusy(true);
@@ -128,7 +134,8 @@ export default function RuleDialog({ title, initial, ruleID, projects, choices, 
       </div>
       <div className="field">
         <label htmlFor="rule-expires">Expires (optional)</label>
-        <input id="rule-expires" type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} />
+        <input id="rule-expires" ref={expiry} type="datetime-local" value={expires}
+          onChange={(e) => setExpires(e.target.value)} />
       </div>
       {!choices && (
         <div className="field-checkbox">
