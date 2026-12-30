@@ -6,6 +6,7 @@ import { useToast } from '../components/Toast';
 import Pagination from '../components/Pagination';
 import { SourcesTable } from '../components/tables';
 import { EmptyState, LoadError, Loading, PageHeader, SearchBox, Select, Tabs } from '../components/ui';
+import { download } from '../lib/download';
 import { SEVERITIES, SOURCE_TYPES, capitalize, errorMessage, formatDate, plural, withQuery } from '../lib/format';
 import { useApi, useDebounced, useFilters } from '../lib/hooks';
 import type { AllowedHost, ExternalSource, Page, Project } from '../lib/types';
@@ -26,18 +27,11 @@ export default function ExternalSources() {
     source_type: filters.get('kind'), q: search,
   };
 
-  // The file holds every match, not only the page on screen. It is fetched
-  // rather than linked, because the request needs the access token.
+  // The file holds every match, not only the page on screen.
   const exportCSV = async () => {
     setExporting(true);
     try {
-      const { data } = await api.get(withQuery('/external-source/export', selection), { responseType: 'blob' });
-      const url = URL.createObjectURL(data);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'external_sources.csv';
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      await download(withQuery('/external-source/export', selection), 'external_sources.csv');
     } catch (err) {
       addToast(errorMessage(err, 'Failed to export'), 'error');
     } finally {

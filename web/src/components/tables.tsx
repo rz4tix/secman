@@ -2,8 +2,14 @@
 // screens each row becomes a card, so every cell names itself in data-label.
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ECOSYSTEMS, FINDING_TYPES, SOURCE_TYPES, formatDate, labelOf } from '../lib/format';
+import { useAuth } from '../contexts/AuthContext';
+import {
+  CATEGORIES, DEPENDENCY_SOURCES, ECOSYSTEMS, FINDING_TYPES, SOURCE_TYPES, formatDate, labelOf,
+} from '../lib/format';
+import { allowBlocked, choicesFor, newRule } from '../lib/rules';
 import type { Dependency, ExternalSource, Finding } from '../lib/types';
+import RuleDialog from './RuleDialog';
+import { useToast } from './Toast';
 import { FileLocation, Severity } from './ui';
 
 /** Where a result was found: the project (on lists of many), file and branch. */
@@ -70,48 +76,117 @@ export function FindingsTable({ findings, showProject }: { findings: Finding[]; 
   );
 }
 
-export function DependencyTable({ dependencies, showProject }: {
+export function DependencyTable({ dependencies, showProject, onChanged }: {
   dependencies: Dependency[];
   showProject?: boolean;
+  /** Called after a rule is saved, which judges the stored results again. */
+  onChanged: () => void;
 }) {
+  const isAdmin = useAuth().user?.role === 'admin';
+  const { addToast } = useToast();
+  const [ruling, setRuling] = useState<{ finding: Dependency; action: 'allow' | 'deny' } | null>(null);
+  const choices = ruling ? choicesFor(ruling.finding, ruling.action) : [];
+
   return (
     <div className="table-container">
       <table className="data-table stack">
         <thead>
           <tr>
-            <th>Risk</th><th>Package</th><th className="col-wide">Why it is flagged</th>
-            <th>Location</th><th>Found</th>
+            <th>Severity</th><th>Package</th><th>Version</th><th>Source</th><th>File</th>
+            <th className="col-reason">Reason</th>
           </tr>
         </thead>
         <tbody>
-          {dependencies.map((d) => (
-            <tr key={d.id} className={d.is_malicious ? 'row-danger' : undefined}>
-              <td data-label="Risk"><Severity level={d.risk_level} /></td>
-              <td data-label="Package">
-                <code className="package">{d.dependency_name}</code>
-                <div className="cell-note">
-                  {labelOf(ECOSYSTEMS, d.dependency_type)}
-                  {d.version_specified && `, version ${d.version_specified}`}
-                </div>
-                {d.is_malicious && <span className="stamp sev-critical">Known malicious</span>}
-              </td>
-              <td data-label="Why it is flagged" className="col-wide">
-                {d.risk_reason}
-                {d.is_malicious && d.known_malicious_match && (
-                  <div className="cell-note">Matches the threat list entry {d.known_malicious_match}</div>
-                )}
-              </td>
-              <td data-label="Location">
-                <Location
-                  project={showProject ? { id: d.project_id, name: d.project_name } : undefined}
-                  projectURL={d.project_web_url} branch={d.branch} path={d.file_path} line={d.line_number}
-                />
-              </td>
-              <td data-label="Found" className="date">{formatDate(d.created_at)}</td>
-            </tr>
-          ))}
+          {dependencies.map((d) => {
+            const blocked = allowBlocked(d);
+            const flagged = d.severity !== 'info';
+            return (
+              <tr key={d.id} className={d.severity === 'critical' ? 'row-danger' : undefined}>
+                <td data-label="Severity"><Severity level={d.severity} /></td>
+                <td data-label="Package">
+                  <code className="package">{d.name}</code>
+                  <div className="cell-note">
+                    {labelOf(ECOSYSTEMS, d.ecosystem)}, {d.direct ? 'direct' : 'transitive'}
+                    {d.scope && d.scope !== 'runtime' && `, ${d.scope}`}
+                  </div>
+                </td>
+                <td data-label="Version">
+                  {d.version
+                    ? <code className="package">{d.version}</code>
+                    : <span className="muted">{d.source_type === 'registry' ? 'Not pinned' : '—'}</span>}
+                  {d.spec && d.spec !== d.version && <div className="cell-note">declared {d.spec}</div>}
+                </td>
+                <td data-label="Source">
+                  {labelOf(DEPENDENCY_SOURCES, d.source_type)}
+                  {/* Text, not links: these addresses come from repository files. */}
+                  {d.source_url && <div className="cell-url">{d.source_url}</div>}
+                  {d.extra_sources.map((source) => <div key={source} className="cell-url">also {source}</div>)}
+                </td>
+                <td data-label="File">
+                  <Location
+                    project={showProject ? { id: d.project_id, name: d.project_name } : undefined}
+                    projectURL={d.project_web_url} branch={d.branch} path={d.file_path} line={d.line_number}
+                  />
+                </td>
+                <td data-label="Reason" className="col-reason">
+                  <div className="cell-name">{labelOf(CATEGORIES, d.category)}</div>
+                  <Description text={d.reason} />
+                  {d.advisories.map((a) => (
+                    <div key={a.id} className="cell-note">
+                      <a href={`https://osv.dev/vulnerability/${encodeURIComponent(a.id)}`}
+                        target="_blank" rel="noopener noreferrer">{a.id}</a>
+                      {!a.confirmed && ', version not confirmed'}
+                    </div>
+                  ))}
+                  {d.rule_id > 0 && <div className="cell-note">Decided by rule #{d.rule_id}</div>}
+                  {isAdmin && (
+                    <>
+                      <div className="cell-actions cell-decide">
+                        {flagged && !blocked && (
+                          <button type="button" className="btn-sm btn-edit"
+                            onClick={() => setRuling({ finding: d, action: 'allow' })}>
+                            Allow
+                          </button>
+                        )}
+                        {d.category !== 'denied' && (
+                          <button type="button" className="btn-sm btn-delete"
+                            onClick={() => setRuling({ finding: d, action: 'deny' })}>
+                            Deny
+                          </button>
+                        )}
+                      </div>
+                      {flagged && blocked && <div className="cell-note">{blocked}</div>}
+                    </>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
+
+      {ruling && choices.length > 0 && (
+        <RuleDialog
+          title={`${ruling.action === 'allow' ? 'Allow' : 'Deny'} ${ruling.finding.name}`}
+          initial={{
+            ...newRule,
+            action: ruling.action,
+            project_id: ruling.finding.project_id,
+            ecosystem: choices[0].ecosystem,
+            match_type: choices[0].match_type,
+            value: choices[0].value,
+            version: choices[0].version,
+          }}
+          choices={choices}
+          projects={[{ id: ruling.finding.project_id, name: `Only ${ruling.finding.project_name}` }]}
+          onClose={() => setRuling(null)}
+          onSaved={() => {
+            setRuling(null);
+            addToast('Rule saved and applied to stored results', 'success');
+            onChanged();
+          }}
+        />
+      )}
     </div>
   );
 }

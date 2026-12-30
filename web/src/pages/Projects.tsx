@@ -13,7 +13,8 @@ const perPage = 25;
 
 const STATUS_FILTERS = [
   ['', 'Any status'], ['active', 'Scanning or queued'], ['completed', 'Scanned'],
-  ['failed', 'Failed'], ['never', 'Not scanned'], ['cancelled', 'Cancelled'],
+  ['partial', 'Incomplete'], ['failed', 'Failed'], ['no_manifests', 'No manifests'],
+  ['skipped_empty', 'Empty repository'], ['never', 'Not scanned'], ['cancelled', 'Cancelled'],
 ] as const;
 
 const SORTS = [
@@ -100,6 +101,7 @@ export default function Projects() {
   const page = Math.min(filters.page, totalPages);
   const shown = matching.slice((page - 1) * perPage, page * perPage);
   const failed = all.filter((p) => p.scan_status === 'failed').length;
+  const incomplete = all.filter((p) => p.scan_status === 'partial').length;
 
   return (
     <div className="page">
@@ -157,6 +159,7 @@ export default function Projects() {
               : `${matching.length} of ${plural(all.length, 'project')}`}
             {inProgress > 0 && `, ${inProgress} scanning or queued`}
             {failed > 0 && `, ${failed} failed`}
+            {incomplete > 0 && `, ${incomplete} incomplete`}
             {isAdmin && inProgress > 0 && (
               <button type="button" className="btn-sm btn-delete" onClick={cancelAll} disabled={busy.has('cancel-all')}>
                 Cancel all scans

@@ -13,6 +13,7 @@ import Findings from './pages/Findings';
 import ExternalSources from './pages/ExternalSources';
 import Profile from './pages/Profile';
 import AdminUsers from './pages/AdminUsers';
+import Policy from './pages/Policy';
 import './index.css';
 
 // The server enforces roles; adminOnly keeps others off pages that cannot load.
@@ -42,6 +43,7 @@ function AppRoutes() {
       <Route path="/projects/:id" element={<ProtectedRoute><ProjectDetail /></ProtectedRoute>} />
       <Route path="/findings" element={<ProtectedRoute><Findings /></ProtectedRoute>} />
       <Route path="/external-sources" element={<ProtectedRoute><ExternalSources /></ProtectedRoute>} />
+      <Route path="/policy" element={<ProtectedRoute adminOnly><Policy /></ProtectedRoute>} />
       <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
       <Route path="/admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
       <Route path="*" element={<Navigate to="/dashboard" replace />} />

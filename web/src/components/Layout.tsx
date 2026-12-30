@@ -16,6 +16,7 @@ const navItems: NavItem[] = [
   { to: '/projects', label: 'Projects', icon: 'crate' },
   { to: '/findings', label: 'Findings', icon: 'lens' },
   { to: '/external-sources', label: 'External Sources', icon: 'signpost' },
+  { to: '/policy', label: 'Policy', icon: 'shield', adminOnly: true },
   { to: '/gitlab-connections', label: 'GitLab Connections', icon: 'link', adminOnly: true },
   { to: '/llm-providers', label: 'LLM Providers', icon: 'bolt', adminOnly: true },
   { to: '/admin/users', label: 'Users', icon: 'posse', adminOnly: true },

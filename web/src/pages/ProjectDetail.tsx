@@ -3,13 +3,15 @@ import { Link, useParams } from 'react-router-dom';
 import api from '../api/client';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../components/Toast';
+import DependencyFilters from '../components/DependencyFilters';
 import Pagination from '../components/Pagination';
 import { DependencyTable, FindingsTable, SourcesTable } from '../components/tables';
 import {
-  EmptyState, LoadError, Loading, PageHeader, ScanStatus, SearchBox, Select, Tabs,
+  EmptyState, LoadError, Loading, PageHeader, ScanNotice, ScanStatus, SearchBox, Select, Tabs,
 } from '../components/ui';
+import { dependencyFiltered, dependencyQuery } from '../lib/dependencies';
 import {
-  ECOSYSTEMS, SEVERITIES, capitalize, errorMessage, formatDateTime, isActive, plural, webURL, withQuery,
+  SEVERITIES, capitalize, errorMessage, formatDateTime, isActive, plural, webURL, withQuery,
 } from '../lib/format';
 import { useApi, useDebounced, useFilters, usePolling } from '../lib/hooks';
 import type {
@@ -45,17 +47,17 @@ function ProjectView({ id }: { id: string }) {
   const recentJobs = useApi<Page<ScanJob>>(`/scan-jobs?project_id=${id}&per_page=50`);
   const branches = useApi<Branch[]>(`/projects/${id}/branches`);
   // Totals for the tabs, which the filters below must not change.
-  const dependencyTotal = useApi<DependencyPage>(`/projects/${id}/dependencies?per_page=1`);
+  const dependencyTotal = useApi<DependencyPage>(`/projects/${id}/dependencies?per_page=1&flagged=true`);
+  const dependencyRead = useApi<DependencyPage>(`/projects/${id}/dependencies?per_page=1`);
   const sourceTotal = useApi<Page<ExternalSource>>(`/external-source/projects/${id}/findings?per_page=1`);
 
   const findings = useApi<Page<Finding>>(tab !== 'findings' ? null : withQuery(`/projects/${id}/findings`, {
     severity: filters.get('severity'), branch: filters.get('branch'), q: search,
     page: filters.page, per_page: perPage,
   }));
+  const dependencySelection = { ...dependencyQuery(filters.get, search), branch: filters.get('branch') };
   const dependencies = useApi<DependencyPage>(tab !== 'dependencies' ? null : withQuery(`/projects/${id}/dependencies`, {
-    risk_level: filters.get('risk'), dependency_type: filters.get('ecosystem'),
-    malicious_only: filters.get('malicious') === 'true', q: search,
-    page: filters.page, per_page: perPage,
+    ...dependencySelection, page: filters.page, per_page: perPage,
   }));
   const sources = useApi<Page<ExternalSource>>(tab !== 'sources' ? null : withQuery(`/external-source/projects/${id}/findings`, {
     page: filters.page, per_page: perPage,
@@ -69,7 +71,7 @@ function ProjectView({ id }: { id: string }) {
   const fullScan = !!project.data && isActive(project.data.scan_status);
 
   const reload = () => Promise.all([
-    project.reload(), recentJobs.reload(), dependencyTotal.reload(), sourceTotal.reload(),
+    project.reload(), recentJobs.reload(), dependencyTotal.reload(), dependencyRead.reload(), sourceTotal.reload(),
     findings.reload(), dependencies.reload(), sources.reload(), history.reload(),
     tab === 'branches' ? branches.reload() : undefined,
   ]);
@@ -140,6 +142,31 @@ function ProjectView({ id }: { id: string }) {
     <EmptyState icon="lens" title="Nothing matches"><p>Change the search or the filters.</p></EmptyState>
   );
   const goToPage = (page: number) => filters.set('page', page);
+  const branchSelect = (
+    <Select label="Branch" value={filters.get('branch')} onChange={(v) => filters.set('branch', v)}
+      options={[['', 'All branches'], ...(branches.data ?? []).map((b): [string, string] => [b.name, b.name])]} />
+  );
+  const neverScanned = p.scan_status === 'never';
+
+  // Only a completed scan may say that there is nothing to find.
+  let noFindings = 'Nothing is listed, but the latest scan did not check everything, '
+    + 'so this does not show that the project is clean.';
+  if (p.scan_status === 'completed') noFindings = 'The last scan turned up nothing.';
+  else if (neverScanned) {
+    noFindings = isAdmin ? 'Choose Scan all branches to check this project.'
+      : 'Findings appear here after an administrator scans this project.';
+  } else if (isActive(p.scan_status)) noFindings = 'A scan is in progress.';
+  else if (p.scan_status === 'no_manifests') {
+    noFindings = 'The latest scan found no problems in the files. It found no dependency files to check.';
+  } else if (p.scan_status === 'skipped_empty') noFindings = 'The repository has no files to scan.';
+
+  let noDependencies = 'No dependencies are stored for this project.';
+  if (p.scan_status === 'completed') noDependencies = 'The files that were read declare no dependencies.';
+  else if (neverScanned) {
+    noDependencies = isAdmin ? 'Choose Scan all branches to check this project.'
+      : 'Dependencies appear here after an administrator scans this project.';
+  }
+  const read = dependencyRead.data?.total ?? 0;
 
   return (
     <div className="page">
@@ -179,6 +206,7 @@ function ProjectView({ id }: { id: string }) {
 
       {project.error && <LoadError message={project.error} onRetry={reload} />}
       {p.description && <p className="description">{p.description}</p>}
+      <ScanNotice status={p.scan_status} />
 
       {summary !== null && (
         <section className="card">
@@ -215,18 +243,12 @@ function ProjectView({ id }: { id: string }) {
                 <SearchBox label="Search title or file" value={filters.get('q')} onChange={(v) => filters.set('q', v)} />
                 <Select label="Severity" value={filters.get('severity')} options={severityOptions}
                   onChange={(v) => filters.set('severity', v)} />
-                <Select label="Branch" value={filters.get('branch')} onChange={(v) => filters.set('branch', v)}
-                  options={[['', 'All branches'], ...(branches.data ?? []).map((b): [string, string] => [b.name, b.name])]} />
+                {branchSelect}
               </>
             }
             empty={filtered ? nothingMatches : (
-              <EmptyState icon="lens" title="No findings">
-                <p>
-                  {p.last_scanned_at
-                    ? 'The last scan turned up nothing.'
-                    : isAdmin ? 'Choose Scan all branches to check this project.'
-                      : 'Findings appear here after an administrator scans this project.'}
-                </p>
+              <EmptyState icon="lens" title={p.scan_status === 'completed' ? 'No findings' : 'Nothing listed'}>
+                <p>{noFindings}</p>
               </EmptyState>
             )}
           >
@@ -243,24 +265,26 @@ function ProjectView({ id }: { id: string }) {
             toolbar={
               <>
                 <SearchBox label="Search package or file" value={filters.get('q')} onChange={(v) => filters.set('q', v)} />
-                <Select label="Risk" value={filters.get('risk')} onChange={(v) => filters.set('risk', v)}
-                  options={[['', 'Any risk'], ...severityOptions.slice(1, 5)]} />
-                <Select label="Ecosystem" value={filters.get('ecosystem')} onChange={(v) => filters.set('ecosystem', v)}
-                  options={[['', 'All ecosystems'], ...ECOSYSTEMS]} />
-                <label className="check">
-                  <input type="checkbox" checked={filters.get('malicious') === 'true'}
-                    onChange={(e) => filters.set('malicious', e.target.checked ? 'true' : '')} />
-                  Known malicious only
-                </label>
+                {branchSelect}
+                <DependencyFilters query={{ ...dependencySelection, project_id: id }} />
               </>
             }
-            empty={dependencyTotal.data?.total ? nothingMatches : (
-              <EmptyState icon="crate" title="No flagged dependencies">
-                <p>Packages a scan considers risky are listed here.</p>
+            empty={dependencyFiltered(filters.get) ? nothingMatches : read > 0 ? (
+              <EmptyState icon="crate" title="Nothing flagged">
+                <p>
+                  {plural(read, 'dependency was', 'dependencies were')} read and none is flagged.
+                  Tick Include unflagged to see them.
+                </p>
+              </EmptyState>
+            ) : (
+              <EmptyState icon="crate" title="No dependencies listed">
+                <p>{noDependencies}</p>
               </EmptyState>
             )}
           >
-            {dependencies.data && <DependencyTable dependencies={dependencies.data.dependencies} />}
+            {dependencies.data && (
+              <DependencyTable dependencies={dependencies.data.dependencies} onChanged={reload} />
+            )}
           </Results>
         )}
 
@@ -348,13 +372,22 @@ function ProjectView({ id }: { id: string }) {
                       <td data-label="Scan" className="date">#{j.id}</td>
                       <td data-label="What">
                         {j.scan_type === 'external_source' ? 'External source check' : 'Full scan'}
-                        <div className="cell-note">{j.branch ? `branch ${j.branch}` : 'default branch'}</div>
+                        <div className="cell-note">
+                          {j.branch ? `branch ${j.branch}` : 'default branch'}
+                          {j.commit_sha && `, commit ${j.commit_sha.slice(0, 8)}`}
+                        </div>
                       </td>
-                      <td data-label="Status"><ScanStatus status={j.status} /></td>
+                      <td data-label="Status">
+                        {/* A finished job says what its scan could tell, not only that it ended. */}
+                        <ScanStatus status={(j.status === 'completed' || j.status === 'skipped') && j.outcome
+                          ? j.outcome : j.status} />
+                      </td>
                       <td data-label="Queued" className="date">{formatDateTime(j.created_at)}</td>
                       <td data-label="Finished" className="date">{formatDateTime(j.completed_at, '—')}</td>
                       <td data-label="Message" className="col-wide">
-                        {j.error_message && <div className="error-text">{j.error_message}</div>}
+                        {j.error_message && (
+                          <div className={j.status === 'failed' ? 'error-text' : 'cell-note'}>{j.error_message}</div>
+                        )}
                         {isAdmin && isActive(j.status) && (
                           <button type="button" className="btn-sm btn-delete" onClick={() => cancelJob(j)}
                             disabled={busy.has(`job-${j.id}`)}>
