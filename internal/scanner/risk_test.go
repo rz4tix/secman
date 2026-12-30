@@ -159,6 +159,13 @@ func TestExternalSources(t *testing.T) {
 			[]string{"2 git_direct high git@github.com:o/a.git"}},
 		{"NuGet.Config", `<add key="x" value="https://nuget.test/v3/index.json" />`,
 			[]string{"1 registry medium https://nuget.test/v3/index.json"}},
+		// As git reads these, the host is what comes before the first ":", whatever
+		// follows. A trusted name further on does not make them trusted.
+		{".gitmodules", "url = evil.test:x@git.company.test:r\nurl = git@evil.test:x@git.company.test:r\nurl = evil.test:r\nurl = git@git.company.test:o/r.git\n",
+			[]string{"1 git_direct high evil.test:x@git.company.test:r", "2 git_direct high git@evil.test:x@git.company.test:r", "3 git_direct high evil.test:r"}},
+		// A digest is not a host.
+		{"Dockerfile", "FROM git.company.test:5000/o/img@sha256:ab12\nFROM git.company.test/o/img:1@sha256:ab12\nFROM registry.test/o/img@sha256:ab12\n",
+			[]string{"3 docker medium registry.test/o/img@sha256:ab12"}},
 		// "latest.com" is not "test.com".
 		{"build.gradle", "maven { url 'https://latest.com/repo' }\nmaven { url = uri(\"http://localhost/repo\") }\n",
 			[]string{"1 registry medium https://latest.com/repo"}},
@@ -175,6 +182,55 @@ func TestExternalSources(t *testing.T) {
 	got := strings.Join(externalSources(".gitmodules", "url = https://bot:s3cretpassword@host.test/o/r.git\n"), " ")
 	if got == "" || strings.Contains(got, "s3cretpassword") {
 		t.Errorf("credentials in a source address: %q", got)
+	}
+}
+
+func TestNoSecretInAnyField(t *testing.T) {
+	// A Telegram address keeps its token where an account name usually is.
+	e := &externalScan{file: "Dockerfile"}
+	e.parse([]byte("RUN curl https://api.telegram.org/bot1:s3cret/sendMessage\n"))
+	if len(e.found) != 1 {
+		t.Fatalf("got %d sources, want 1", len(e.found))
+	}
+	if got := fmt.Sprintf("%+v", e.found[0]); strings.Contains(got, "s3cret") {
+		t.Errorf("the token is stored: %s", got)
+	}
+}
+
+func TestLargeManifest(t *testing.T) {
+	const packages = maxFindingsPerScan + 100
+	var manifest strings.Builder
+	manifest.WriteString("{\"dependencies\": {\n")
+	for i := range packages {
+		fmt.Fprintf(&manifest, "\"p%d\": \"o/p%d\",\n", i, i)
+	}
+	manifest.WriteString("\"last\": \"1.0.0\"\n}}")
+
+	e := &externalScan{file: "package.json"}
+	e.parse([]byte(manifest.String()))
+	if len(e.found) != maxFindingsPerScan+1 {
+		t.Fatalf("collected %d sources, want one more than can be stored", len(e.found))
+	}
+	for _, f := range e.found {
+		var i int
+		if _, err := fmt.Sscanf(f.SourceURL, "o/p%d", &i); err != nil || f.LineNumber != i+2 {
+			t.Fatalf("%s reported on line %d", f.SourceURL, f.LineNumber)
+		}
+	}
+}
+
+func TestRequirementURLNames(t *testing.T) {
+	// A name taken from a URL must not carry its token or password along.
+	for line, want := range map[string]string{
+		"https://host.test/dl/pkg.tar.gz?token=s3cret":    "pkg.tar.gz",
+		"https://bot:s3cret@host.test":                    "host.test",
+		"git+https://bot:s3cret@host.test/o/r.git":        "r",
+		"https://host.test/dl/x.whl?key=s3cret#egg=mylib": "mylib",
+	} {
+		got := NewDependencyScanner(nil).ScanFile(1, 1, "requirements.txt", []byte(line+"\n"))
+		if len(got) != 1 || got[0].DependencyName != want {
+			t.Errorf("%s: want a finding named %q, got %+v", line, want, got)
+		}
 	}
 }
 

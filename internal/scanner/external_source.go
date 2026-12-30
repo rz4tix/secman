@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/url"
 	"path"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -45,20 +46,39 @@ func hostMatches(host, domain string) bool {
 // Shorthands npm and Bundler accept for public code hosts.
 var hostShorthands = map[string]string{"github:": "github.com", "gitlab:": "gitlab.com", "bitbucket:": "bitbucket.org"}
 
+// The digest that pins a container image. It is not part of the address.
+var imageDigest = regexp.MustCompile(`@sha(?:256|512):[0-9a-fA-F]+$`)
+
+// bareAddress removes what surrounds an address as written in a file.
+func bareAddress(address string) string {
+	return imageDigest.ReplaceAllString(strings.Trim(strings.TrimSpace(address), `'"`), "")
+}
+
+// scpAddress splits git's "[user@]host:path" form. As git does, it ends the host
+// at the first ":" that has no "/" before it, so an "@" further on belongs to the
+// path and names no host.
+func scpAddress(address string) (host, repository string, ok bool) {
+	head, repository, found := strings.Cut(address, ":")
+	// "python:3.12" and "workspace:*" are not addresses.
+	if !found || strings.Contains(address, "://") || strings.Contains(head, "/") ||
+		!(strings.Contains(head, ".") || strings.Contains(address, "@")) {
+		return "", "", false
+	}
+	return strings.ToLower(head[strings.LastIndex(head, "@")+1:]), repository, true
+}
+
 // extractDomain returns the host an address points at, or "".
 func extractDomain(address string) string {
-	address = strings.Trim(strings.TrimSpace(address), `'"`)
+	address = bareAddress(address)
 	for prefix, host := range hostShorthands {
 		if strings.HasPrefix(address, prefix) {
 			return host
 		}
 	}
+	if host, _, ok := scpAddress(address); ok {
+		return host
+	}
 	if !strings.Contains(address, "://") {
-		// git@host:owner/repository
-		if _, rest, ok := strings.Cut(address, "@"); ok && strings.Contains(rest, ":") {
-			host, _, _ := strings.Cut(rest, ":")
-			return strings.ToLower(host)
-		}
 		// host/path, as in Go modules and container images
 		first, _, ok := strings.Cut(address, "/")
 		if ok && strings.Contains(first, ".") {
@@ -75,7 +95,7 @@ func extractDomain(address string) string {
 
 // extractOwner returns the account or group an address belongs to, or "".
 func extractOwner(address string) string {
-	address = strings.Trim(strings.TrimSpace(address), `'"`)
+	address = bareAddress(address)
 	for prefix := range hostShorthands {
 		if rest, ok := strings.CutPrefix(address, prefix); ok {
 			owner, _, _ := strings.Cut(rest, "/")
@@ -93,11 +113,10 @@ func extractOwner(address string) string {
 		}
 		return ""
 	}
-	if _, rest, ok := strings.Cut(address, "@"); ok {
-		if _, repository, ok := strings.Cut(rest, ":"); ok {
-			owner, _, _ := strings.Cut(repository, "/")
-			return owner
-		}
+	// Without a user, "host:5000/image" is a port, not an owner.
+	if _, repository, ok := scpAddress(address); ok && strings.Contains(address, "@") {
+		owner, _, _ := strings.Cut(repository, "/")
+		return owner
 	}
 	parts := strings.Split(address, "/")
 	if len(parts) >= 2 && strings.Contains(parts[0], ".") {
@@ -141,17 +160,27 @@ func (e *externalScan) external(address string) (string, bool) {
 // report records an external source. Code taken from a public GitHub or GitLab
 // account is under nobody's control here, so it counts for more.
 func (e *externalScan) report(line int, source, owner, sourceType, risk, reason string) {
+	// One more than can be stored, so that the scan can say it left some out.
+	if len(e.found) > maxFindingsPerScan {
+		return
+	}
 	if host := extractDomain(source); risk == "medium" && (host == "github.com" || host == "gitlab.com") {
 		risk, reason = "high", "[External Public VCS] "+reason
 	}
-	// Addresses and reasons can carry credentials, which are not stored.
+	// Addresses and reasons can carry credentials, which are not stored. The owner
+	// is taken from the address: if redaction removed it there, it was part of a
+	// secret, as a Telegram bot token is.
+	safe := redact.Text(source)
+	if !strings.Contains(strings.ToLower(safe), strings.ToLower(owner)) {
+		owner = ""
+	}
 	e.found = append(e.found, models.ExternalSourceFinding{
 		ProjectID:  e.projectID,
 		ScanJobID:  e.jobID,
 		Branch:     e.branch,
 		FilePath:   e.file,
 		LineNumber: line,
-		SourceURL:  boundedText(redact.Text(source)),
+		SourceURL:  boundedText(safe),
 		Owner:      boundedText(redact.Text(owner)),
 		SourceType: sourceType,
 		RiskLevel:  risk,
@@ -316,6 +345,7 @@ func (s *Scanner) ScanExternalSources(projectID, jobID int64, gitlabProjectID in
 	}
 	if len(found) > maxFindingsPerScan {
 		found = found[:maxFindingsPerScan]
+		stopped = fmt.Sprintf("only the first %d external sources were reported", maxFindingsPerScan)
 	}
 
 	superseded := func(file string) bool { return read[file] || (present != nil && !present[file]) }
