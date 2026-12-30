@@ -37,10 +37,28 @@ func bounded(s string, n int) string {
 }
 
 // unreliable reports whether a kept address may differ from the one that is
-// fetched: it could not be read, or was too long to keep whole. No rule or
-// trusted host can approve it.
+// fetched: it could not be read, was too long to keep whole, or has dot segments
+// that a Git or SSH server resolves in its own way. No rule or trusted host can
+// approve it; deny rules still see what is kept of it.
 func unreliable(address string) bool {
-	return address == unreadableAddress || strings.HasSuffix(address, cutMark)
+	if address == unreadableAddress || strings.HasSuffix(address, cutMark) {
+		return true
+	}
+	u, err := url.Parse(address)
+	return err == nil && u.Host != "" && u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" &&
+		hasDotSegment(strings.Split(u.Path, "/"))
+}
+
+// isWebAddress reports whether a value starts as a web address does. Some
+// clients read "https:host/path" as one too.
+func isWebAddress(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+}
+
+// isAddress reports whether a value names a place on a network, not a file.
+func isAddress(s string) bool {
+	return strings.Contains(s, "://") || isWebAddress(s)
 }
 
 // "user:password@host:path", which is not a URL.
@@ -50,10 +68,14 @@ var scpPassword = regexp.MustCompile(`(^|[\s='"@+])[A-Za-z0-9._\-]+:[^/\s@'"]+@(
 // scheme: "%20https://" hides it from a pattern that looks for a word.
 var anyUserinfo = regexp.MustCompile(`(://)[^/\s'"?#]*@`)
 
+// The same in a web address written without the slashes.
+var shortUserinfo = regexp.MustCompile(`((?i:https?):/?)[^/\s'"?#]+@`)
+
 // cleanSpec removes credentials from a value before it is kept.
 func cleanSpec(s string) string {
 	s = redact.Text(strings.TrimSpace(s))
 	s = anyUserinfo.ReplaceAllString(s, "${1}[redacted]@")
+	s = shortUserinfo.ReplaceAllString(s, "${1}[redacted]@")
 	s = scpPassword.ReplaceAllString(s, "${1}[redacted]@${2}")
 	return bounded(s, maxText)
 }
@@ -83,8 +105,8 @@ func sourceAddress(raw string) string {
 			raw = raw[j+1:]
 		}
 	} else {
-		// To some clients "https:host/path" is a web address as well.
-		if lower := strings.ToLower(raw); strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
+		// "https:host/path" is not read the same way by every client.
+		if isWebAddress(raw) {
 			return unreadableAddress
 		}
 		m := scpAddress.FindStringSubmatch(raw)
@@ -107,6 +129,7 @@ func sourceAddress(raw string) string {
 		end = len(rest)
 	}
 	authority, tail := rest[:end], rest[end:]
+	written := tail // with the query and fragment
 	// Some clients read "\" as "/", which would change what the host is.
 	if strings.Contains(authority, `\`) {
 		return unreadableAddress
@@ -129,6 +152,10 @@ func sourceAddress(raw string) string {
 	// npm also takes "ssh://git@host:owner/repository".
 	if scheme == "ssh" && !strings.HasPrefix(authority, "[") {
 		if host, first, found := strings.Cut(authority, ":"); found && strings.Trim(first, "0123456789") != "" {
+			// An "@" further on means that this was a password, not a folder.
+			if strings.Contains(first+written, "@") {
+				return unreadableAddress
+			}
 			authority, tail = host, "/"+first+tail
 		}
 	}
@@ -142,11 +169,10 @@ func sourceAddress(raw string) string {
 	u.ForceQuery = false
 	u.Fragment = ""
 	u.RawFragment = ""
+	// Git and SSH servers do not resolve dot segments as web clients do, so
+	// theirs stay as written, and unreliable reports them.
 	if web {
 		removeDotSegments(u)
-	} else if hasDotSegment(strings.Split(u.Path, "/")) {
-		// Git and SSH servers resolve these in their own way, unlike web ones.
-		return unreadableAddress
 	}
 	if u.Host != "" {
 		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")

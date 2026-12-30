@@ -80,7 +80,7 @@ func (p *parsing) npmAddress(d *Dependency, s string) {
 	}
 	lower := strings.ToLower(s)
 	switch {
-	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
+	case isWebAddress(lower):
 		if repository, ref, ok := archiveSource(s); ok {
 			setGit(d, repository, ref)
 			return

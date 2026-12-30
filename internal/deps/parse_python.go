@@ -284,7 +284,7 @@ func (p *parsing) include(value string, constraint bool) {
 	if value == "" {
 		return
 	}
-	if strings.Contains(value, "://") {
+	if isAddress(value) {
 		p.problem("includes a file by URL, which is not fetched")
 		return
 	}
@@ -310,7 +310,7 @@ func (p *parsing) pipIndex(value string, additional bool) {
 // pipFindLinks reads --find-links. A folder of the repository is not a problem;
 // an address or a folder elsewhere is another source of packages.
 func (p *parsing) pipFindLinks(value string) {
-	if strings.Contains(value, "://") {
+	if isAddress(value) {
 		p.pipIndex(value, true)
 		return
 	}
@@ -442,7 +442,7 @@ func (p *parsing) pythonAddress(d *Dependency, address string) {
 		d.SourceType, d.SourceURL = SourceURL, sourceAddress(bare)
 	case strings.HasPrefix(lower, "file:"):
 		p.setPath(d, strings.TrimPrefix(bare[len("file:"):], "//"))
-	case strings.Contains(lower, "://"):
+	case isAddress(lower):
 		if repository, ref, ok := archiveSource(bare); ok {
 			setGit(d, repository, ref)
 		} else {
@@ -503,7 +503,7 @@ func (p *parsing) tableSource(d *Dependency, source map[string]any) {
 		if folder := text(source["path"]); folder != "" {
 			p.setPath(d, folder)
 		}
-	case strings.Contains(address, "://"):
+	case isAddress(address):
 		if repository, ref, ok := archiveSource(address); ok {
 			setGit(d, repository, ref)
 		} else {
@@ -743,7 +743,7 @@ func parsePipConf(p *parsing) {
 				case "extra-index-url":
 					p.registry(Registry{Ecosystem: EcosystemPip, URL: sourceAddress(field), Additional: true, Dir: true})
 				case "find-links":
-					if strings.Contains(field, "://") {
+					if isAddress(field) {
 						p.registry(Registry{Ecosystem: EcosystemPip, URL: sourceAddress(field), Additional: true, Dir: true})
 					}
 				}
@@ -768,7 +768,7 @@ func parseSetupCfg(p *parsing) {
 			scope = ScopeOptional
 		case entry.section == "options" && entry.key == "dependency_links":
 			for _, value := range entry.values {
-				if strings.Contains(value.text, "://") {
+				if isAddress(value.text) {
 					p.pipIndex(value.text, true)
 				}
 			}
@@ -926,7 +926,7 @@ func parseUVLock(p *parsing) {
 			Line: p.textLine(`name = "` + name + `"`)}
 		switch {
 		case text(source["registry"]) != "":
-			if registry := text(source["registry"]); strings.Contains(registry, "://") {
+			if registry := text(source["registry"]); isAddress(registry) {
 				d.SourceURL = sourceAddress(registry)
 				p.uvArtifacts(&d, entry)
 			} else {

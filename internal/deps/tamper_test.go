@@ -181,6 +181,9 @@ func TestAddressesKeepNoPassword(t *testing.T) {
 		"https://host.example/https://user:s3cret@evil.example/",
 		"https://user:${PASSWORD}s3cret@host.example/simple",
 		`https://evil.example\@registry.npmjs.org/`,
+		"ssh://user:s3cret/x@host.example/o/r",
+		"ssh://user:s3cret?x@host.example/o/r",
+		"https:user:s3cret@host.example/x",
 	} {
 		got := sourceAddress(raw)
 		if strings.Contains(got, "s3cret") {
@@ -193,8 +196,10 @@ func TestAddressesKeepNoPassword(t *testing.T) {
 	if got := sourceAddress("https://user:${PASSWORD}@pypi.corp.example/simple"); got != "https://pypi.corp.example/simple" {
 		t.Errorf("variables in the password: %q", got)
 	}
-	if got := cleanSpec("x%20https://user:s3cret@h.example/"); strings.Contains(got, "s3cret") {
-		t.Errorf("spec keeps the password: %q", got)
+	for _, spec := range []string{"x%20https://user:s3cret@h.example/", "https:user:s3cret@h.example/x", "HTTP:/u:s3cret@h.example/"} {
+		if got := cleanSpec(spec); strings.Contains(got, "s3cret") {
+			t.Errorf("spec keeps the password: %q", got)
+		}
 	}
 }
 
@@ -464,6 +469,7 @@ func TestAddressesThatCannotBeRead(t *testing.T) {
 		"git@host.test:good/../../evil/x.git",
 		"https:host.test/x",
 		"https://host.test:port/x",
+		"ssh://user:s3cret/x@host.test/o/r",
 	} {
 		d := registryDependency("x")
 		d.SourceType, d.SourceURL = SourceURL, sourceAddress(address)
@@ -483,5 +489,29 @@ func TestIncludesBeyondTheLimitAreReported(t *testing.T) {
 	result := parse(t, "requirements.txt", content.String())
 	if !result.IncludesCut || len(result.Includes) != maxFileIncludes || len(result.Problems) == 0 {
 		t.Errorf("cut %v, %d includes, problems %v", result.IncludesCut, len(result.Includes), result.Problems)
+	}
+}
+
+// Dot segments on a Git or SSH server do not hide the host from a deny rule.
+func TestDenySeesHostBehindDotSegments(t *testing.T) {
+	d := registryDependency("x")
+	d.SourceType, d.SourceURL = SourceGit, sourceAddress("ssh://evil.example/a/../x")
+	deny := rule(1, ActionDeny, MatchRegistryHost, "evil.example")
+	p := &Policy{Now: time.Now(), Rules: []Rule{deny}}
+	expect(t, "denied host", p.Evaluate(d, 1), CategoryDenied, Critical, 1)
+}
+
+// "https:host/path" is an address wherever it is written, never a local path or
+// a package of the public registry.
+func TestAddressWithoutSlashes(t *testing.T) {
+	for file, content := range map[string]string{
+		"package.json":     `{"dependencies":{"x":"https:evil.example/x.tgz"}}`,
+		"requirements.txt": "x @ https:evil.example/x.tar.gz\n",
+		"pyproject.toml":   "[tool.poetry.dependencies]\nx = { url = \"https:evil.example/x.tar.gz\" }\n",
+	} {
+		d := find(t, parse(t, file, content).Deps, "x")
+		if d.SourceType != SourceURL || d.SourceURL != unreadableAddress {
+			t.Errorf("%s: %s %q", file, d.SourceType, d.SourceURL)
+		}
 	}
 }

@@ -139,7 +139,7 @@ func parseNuGetConfig(p *parsing) {
 			continue
 		}
 		address := s.address
-		if strings.Contains(address, "://") {
+		if isAddress(address) {
 			address = sourceAddress(address)
 		} else {
 			folder, outside := localPath(p.file, address)
