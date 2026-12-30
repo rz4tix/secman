@@ -15,16 +15,14 @@ type ScanJob struct {
 	ProjectID int64
 	Branch    string
 	Status    models.ScanStatus
-	ScanType  string
 	CreatedAt time.Time
 }
 
 // Worker processes scan jobs from the database.
 type Worker struct {
-	db              *database.DB
-	scanner         *Scanner
-	extSourceScanner *ExternalSourceScanner
-	quit            chan struct{}
+	db      *database.DB
+	scanner *Scanner
+	quit    chan struct{}
 }
 
 // NewWorker creates a new scan worker.
@@ -34,12 +32,6 @@ func NewWorker(db *database.DB, scanner *Scanner) *Worker {
 		scanner: scanner,
 		quit:    make(chan struct{}),
 	}
-}
-
-// SetExternalSourceScanner sets the external source scanner on the worker.
-// Called after initialization when the GitLab client is available.
-func (w *Worker) SetExternalSourceScanner(ext *ExternalSourceScanner) {
-	w.extSourceScanner = ext
 }
 
 // Start begins the worker loop that polls for pending scan jobs.
@@ -131,7 +123,7 @@ func (w *Worker) fetchPendingJobs() ([]ScanJob, error) {
 	var jobs []ScanJob
 	for rows.Next() {
 		var job ScanJob
-		if err := rows.Scan(&job.ID, &job.ProjectID, &job.Status, &job.CreatedAt, &job.Branch, &job.ScanType); err != nil {
+		if err := rows.Scan(&job.ID, &job.ProjectID, &job.Status, &job.CreatedAt, &job.Branch); err != nil {
 			log.Printf("[Worker] Error scanning job row: %v", err)
 			continue
 		}
@@ -195,10 +187,6 @@ func (w *Worker) processJob(job ScanJob) {
 		log.Printf("[Worker] Scan failed for project %d (branch: %s): %v", job.ProjectID, branch, err)
 		// Job status already set to failed by ScanProject
 	}
-
-	log.Printf("[Worker] External source scan completed for project %d: %d findings", job.ProjectID, len(findings))
-	now := time.Now()
-	w.scanner.updateJobStatus(job.ID, "completed", &now, "")
 }
 
 // ensureRepository ensures a repository record exists for the project.
