@@ -137,14 +137,21 @@ func (e *externalScan) goSum(lines []string) {
 
 // --- JavaScript ---
 
-// lineOf returns the number of the first line holding text, or 0.
-func lineOf(lines []string, text string) int {
+// A key of a JSON object, as written.
+var jsonKey = regexp.MustCompile(`"([^"]*)"\s*:`)
+
+// keyLines maps each key to the number of the first line that has it. Searching
+// the file once per dependency would take time quadratic in its size.
+func keyLines(lines []string) map[string]int {
+	numbers := map[string]int{}
 	for i, line := range lines {
-		if strings.Contains(line, text) {
-			return i + 1
+		for _, m := range jsonKey.FindAllStringSubmatch(line, -1) {
+			if _, seen := numbers[m[1]]; !seen {
+				numbers[m[1]] = i + 1
+			}
 		}
 	}
-	return 0
+	return numbers
 }
 
 // packageJSON reads the dependency sections only: the other addresses in a
@@ -159,6 +166,7 @@ func (e *externalScan) packageJSON(content []byte, lines []string) {
 	if json.Unmarshal(content, &manifest) != nil {
 		return
 	}
+	numbers := keyLines(lines)
 	for _, section := range []map[string]any{manifest.Dependencies, manifest.DevDependencies, manifest.OptionalDependencies, manifest.PeerDependencies} {
 		for name, value := range section {
 			version, ok := value.(string)
@@ -170,7 +178,7 @@ func (e *externalScan) packageJSON(content []byte, lines []string) {
 				address = "github:" + version
 			}
 			if _, ok := e.external(address); ok {
-				e.report(lineOf(lines, `"`+name+`"`), version, extractOwner(address), "git_direct", "high",
+				e.report(numbers[name], version, extractOwner(address), "git_direct", "high",
 					fmt.Sprintf("Package '%s' is installed directly from a repository or URL", name))
 			}
 		}

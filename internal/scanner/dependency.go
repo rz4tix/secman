@@ -2,6 +2,7 @@ package scanner
 
 import (
 "encoding/json"
+"net/url"
 "path"
 "path/filepath"
 "regexp"
@@ -122,13 +123,26 @@ version = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSp
 // A bare URL: the package is named after "#egg=" or the last path part.
 address, egg, _ := strings.Cut(line, "#egg=")
 if name = egg; name == "" {
-name = strings.TrimSuffix(path.Base(strings.TrimRight(address, "/")), ".git")
+name = urlPackageName(address)
 }
 version = line
 }
 findings = append(findings, ds.analyzeDependency(projectID, scanJobID, filePath, name, version, "pip")...)
 }
 return findings
+}
+
+// urlPackageName names the package at a URL after the last part of its path. The
+// rest of a URL can hold passwords and tokens, so none of it goes into the name.
+func urlPackageName(address string) string {
+u, err := url.Parse(strings.Fields(address)[0])
+if err != nil {
+return "package from a URL"
+}
+if name := strings.TrimSuffix(path.Base(u.Path), ".git"); name != "." && name != "/" {
+return name
+}
+return u.Hostname()
 }
 
 // scanGoMod parses go.mod for dependencies. Only require lines name them: the
