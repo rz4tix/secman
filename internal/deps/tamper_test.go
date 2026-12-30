@@ -392,3 +392,49 @@ func TestVendorAccountIsOnGitHub(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyPathSegmentsAreKept(t *testing.T) {
+	// ".." removes the empty segment before it, not the folder before that.
+	const address = "https://github.com/evil//../trusted"
+	if got := sourceAddress(address); got != "https://github.com/evil/trusted" {
+		t.Errorf("address %q", got)
+	}
+	if repo, _, _ := archiveSource("https://github.com/evil//../good/repo/archive/v1.tar.gz"); repo == "https://github.com/good/repo" {
+		t.Errorf("archive read as %q", repo)
+	}
+}
+
+func TestDenyIsBroadAndAllowIsStrict(t *testing.T) {
+	d := registryDependency("x")
+	allow := rule(1, ActionAllow, MatchURLPrefix, "https://github.com/evil")
+	deny := rule(2, ActionDeny, MatchURLPrefix, "https://github.com/evil")
+	owner := rule(3, ActionDeny, MatchGitOwner, "github.com/evil")
+	for _, address := range []string{
+		"http://github.com/evil/x",
+		"git://github.com/evil/x.git",
+		"ssh://github.com/Evil/x",
+		"https://github.com:8443/evil/x",
+		"https://github.com/evil%2Fx",
+		"https://github.com/other%2F..%2Fevil/x",
+	} {
+		if !deny.matches(&d, address) {
+			t.Errorf("prefix does not deny %s", address)
+		}
+		if !owner.matches(&d, address) {
+			t.Errorf("owner does not deny %s", address)
+		}
+	}
+	for _, address := range []string{
+		"http://github.com/evil/x",
+		"https://github.com/evil/x%2F..%2F..%2Fother",
+		"https://github.com/evil%2Fx",
+		"https://github.com/evil/..%5C..%5Cother",
+	} {
+		if allow.matches(&d, address) {
+			t.Errorf("%s allowed", address)
+		}
+	}
+	if !allow.matches(&d, "https://github.com/evil/x") {
+		t.Error("the plain address is not allowed")
+	}
+}

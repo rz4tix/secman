@@ -138,19 +138,32 @@ func sourceAddress(raw string) string {
 
 // removeDotSegments resolves "." and ".." as clients do before they ask, so
 // that an address cannot read as one thing and fetch another. It works on the
-// path as written: to a client, an escaped "/" does not separate segments.
+// path as written: to a client an escaped "/" does not separate segments, and
+// an empty segment is one that ".." removes.
 func removeDotSegments(u *url.URL) {
 	segments := strings.Split(u.EscapedPath(), "/")
+	kept := segments[:1:1] // what stands before the first "/"
 	dots := false
-	for i, segment := range segments {
-		if s := strings.ReplaceAll(strings.ToLower(segment), "%2e", "."); s == "." || s == ".." {
-			segments[i], dots = s, true
+	for i := 1; i < len(segments); i++ {
+		switch strings.ReplaceAll(strings.ToLower(segments[i]), "%2e", ".") {
+		case "..":
+			if len(kept) > 1 {
+				kept = kept[:len(kept)-1]
+			}
+		case ".":
+		default:
+			kept = append(kept, segments[i])
+			continue
+		}
+		dots = true
+		if i == len(segments)-1 {
+			kept = append(kept, "") // what names a folder still does
 		}
 	}
 	if !dots {
 		return
 	}
-	cleaned := path.Clean("/" + strings.Join(segments, "/"))
+	cleaned := strings.Join(kept, "/")
 	if decoded, err := url.PathUnescape(cleaned); err == nil {
 		u.Path, u.RawPath = decoded, cleaned
 	}

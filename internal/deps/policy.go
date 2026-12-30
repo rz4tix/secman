@@ -127,7 +127,9 @@ func (r *Rule) Normalize(now time.Time) error {
 			!slices.Contains([]string{"http", "https", "ssh", "git"}, strings.ToLower(u.Scheme)) {
 			return errors.New("the value must be an address such as https://host/path, without user or query")
 		}
-		r.Value = sourceAddress(r.Value)
+		if r.Value = sourceAddress(r.Value); r.Value == unreadableAddress {
+			return errors.New("the address cannot be read")
+		}
 	case MatchGitOwner:
 		parts := strings.Split(strings.Trim(r.Value, "/"), "/")
 		if strings.ContainsAny(r.Value, "@?#:* ") || len(parts) < 2 || slices.Contains(parts, "") ||
@@ -225,21 +227,70 @@ func hostPort(u *url.URL) string {
 	}
 }
 
-// prefixMatch reports whether an address is below another one: the same scheme,
-// host and port, and whole path segments.
-func prefixMatch(address, prefix string) bool {
+// The path of a rule or an address can be read in two ways: as a client sends
+// it, where an escaped "/" stays inside its segment, and decoded, with "." and
+// ".." resolved, as some servers do. An allow rule takes the first and only an
+// address that means one thing; a deny rule takes either.
+func pathAsWritten(u *url.URL) []string {
+	var segments []string
+	for _, segment := range strings.Split(u.EscapedPath(), "/") {
+		if decoded, err := url.PathUnescape(segment); err == nil {
+			segment = decoded
+		}
+		if segment != "" {
+			segments = append(segments, segment)
+		}
+	}
+	return segments
+}
+
+func pathDecoded(u *url.URL) []string {
+	cleaned := strings.Trim(path.Clean("/"+strings.ReplaceAll(u.Path, `\`, "/")), "/")
+	if cleaned == "" {
+		return nil
+	}
+	return strings.Split(cleaned, "/")
+}
+
+// ambiguousPath reports whether servers may disagree about what a path names:
+// it holds "." or "..", or a "\", possibly behind an escape.
+func ambiguousPath(u *url.URL) bool {
+	return strings.Contains(u.Path, `\`) || hasDotSegment(strings.Split(u.Path, "/"))
+}
+
+// below reports whether a path starts with all the segments of another.
+func below(have, want []string, same func(a, b string) bool) bool {
+	return len(have) >= len(want) && slices.EqualFunc(have[:len(want)], want, same)
+}
+
+// sameName compares names as code hosts do.
+func sameName(a, b string) bool {
+	return strings.EqualFold(strings.TrimSuffix(a, ".git"), strings.TrimSuffix(b, ".git"))
+}
+
+// prefixMatch reports whether an address is below another one, in whole path
+// segments. Allowing takes the same scheme, host and port. Denying covers every
+// way of fetching from the host, and every port unless the rule names one.
+func prefixMatch(address, prefix string, deny bool) bool {
 	a, errAddress := url.Parse(address)
 	p, errPrefix := url.Parse(prefix)
-	if errAddress != nil || errPrefix != nil || a.Host == "" ||
-		!strings.EqualFold(a.Scheme, p.Scheme) || hostPort(a) != hostPort(p) {
+	if errAddress != nil || errPrefix != nil || a.Host == "" {
 		return false
 	}
-	have, want := path.Clean("/"+a.Path), path.Clean("/"+p.Path)
-	return want == "/" || have == want || strings.HasPrefix(have, want+"/")
+	if deny {
+		if hostOf(address) != hostOf(prefix) || (hostPort(p) != hostOf(prefix) && hostPort(a) != hostPort(p)) {
+			return false
+		}
+		return below(pathAsWritten(a), pathAsWritten(p), sameName) || below(pathDecoded(a), pathDecoded(p), sameName)
+	}
+	if !strings.EqualFold(a.Scheme, p.Scheme) || hostPort(a) != hostPort(p) || ambiguousPath(a) {
+		return false
+	}
+	return below(pathAsWritten(a), pathAsWritten(p), func(have, want string) bool { return have == want })
 }
 
 // ownerMatch reports whether an address belongs to "host/owner[/group]".
-func ownerMatch(address, owner string) bool {
+func ownerMatch(address, owner string, deny bool) bool {
 	want := strings.Split(owner, "/")
 	if hostOf(address) != want[0] {
 		return false
@@ -248,17 +299,10 @@ func ownerMatch(address, owner string) bool {
 	if err != nil {
 		return false
 	}
-	segments := strings.Split(strings.Trim(path.Clean("/"+u.Path), "/"), "/")
-	want = want[1:]
-	if len(segments) < len(want) {
-		return false
+	if deny {
+		return below(pathAsWritten(u), want[1:], sameName) || below(pathDecoded(u), want[1:], sameName)
 	}
-	for i, part := range want {
-		if !strings.EqualFold(strings.TrimSuffix(segments[i], ".git"), strings.TrimSuffix(part, ".git")) {
-			return false
-		}
-	}
-	return true
+	return !ambiguousPath(u) && below(pathAsWritten(u), want[1:], sameName)
 }
 
 // effectiveURL is where a dependency is fetched from in the first place.
@@ -287,14 +331,14 @@ func (r *Rule) matches(d *Dependency, address string) bool {
 	case MatchRegistryHost:
 		return hostOf(address) == r.Value
 	case MatchURLPrefix:
-		return prefixMatch(address, r.Value)
+		return prefixMatch(address, r.Value, r.Action == ActionDeny)
 	case MatchGitOwner:
 		// Go modules are named after the repository they come from, and some
 		// lockfiles record addresses on code hosts for registry packages.
 		if d.SourceType == SourceGit || d.SourceType == SourceURL ||
 			(d.Ecosystem == EcosystemGo && d.SourceType == SourceRegistry) ||
 			slices.Contains(codeHosts, hostOf(address)) {
-			return ownerMatch(address, r.Value)
+			return ownerMatch(address, r.Value, r.Action == ActionDeny)
 		}
 	case MatchPackageExact:
 		return canonicalName(d.Ecosystem, d.Name) == canonicalName(d.Ecosystem, r.Value)
