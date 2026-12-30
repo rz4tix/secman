@@ -69,6 +69,7 @@ func (f *fileReader) read(filePath string) ([]byte, error) {
 func (r *scanResult) addDependencyFile(filePath string, content []byte) {
 	if len(r.files) >= maxDependencyFiles {
 		r.dependenciesCut[filePath] = true
+		r.unfollowed = true // what it includes is not known
 		return
 	}
 	r.files = append(r.files, deps.Parse(filePath, content))
@@ -84,6 +85,7 @@ func (r *scanResult) followIncludes(ctx context.Context, reader *fileReader) {
 	included := 0
 	for i := 0; i < len(r.files); i++ { // included files may include more
 		from := r.files[i].File
+		r.unfollowed = r.unfollowed || r.files[i].IncludesCut
 		for _, include := range r.files[i].Includes {
 			if parsed[include.Path] {
 				continue
@@ -94,6 +96,7 @@ func (r *scanResult) followIncludes(ctx context.Context, reader *fileReader) {
 				continue
 			}
 			if included++; included > maxIncludedFiles {
+				r.unfollowed = true
 				r.notes = append(r.notes, fmt.Sprintf("only %d included files were read", maxIncludedFiles))
 				return
 			}

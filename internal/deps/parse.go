@@ -68,6 +68,8 @@ type Result struct {
 	Locked bool
 	// Workspaces says that the file links the packages of the repository.
 	Workspaces bool
+	// IncludesCut says that more files are included than were kept.
+	IncludesCut bool
 }
 
 type parsing struct {

@@ -39,7 +39,11 @@ func TestSpoofedHosts(t *testing.T) {
 		}
 		d := registryDependency("x")
 		d.SourceURL = clean
-		expect(t, address, p.Evaluate(d, 1), CategoryUnapprovedRegistry, High, 0)
+		want := CategoryUnapprovedRegistry
+		if clean == unreadableAddress {
+			want = CategoryAmbiguousSource
+		}
+		expect(t, address, p.Evaluate(d, 1), want, High, 0)
 	}
 	for _, address := range []string{"https://registry.npmjs.org/x", "https://REGISTRY.npmjs.org./x"} {
 		if !officialAddress(EcosystemNPM, sourceAddress(address)) {

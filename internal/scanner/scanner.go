@@ -107,6 +107,8 @@ type scanResult struct {
 	// unasked are the declarations whose names OSV may not be sent. What was
 	// reported about one stays for as long as it is declared the same.
 	unasked map[string]bool
+	// unfollowed says that a limit may have left an included file unread.
+	unfollowed bool
 }
 
 // declaration names a package as it is declared, the way the description of a
@@ -295,7 +297,7 @@ func (s *Scanner) readRepository(ctx context.Context, client *gitlab.Client, job
 		r.notes = append(r.notes, fmt.Sprintf("not every secret was reported in %d file(s): the limit is %d a file and %d a scan",
 			n, maxFindingsPerFile, maxFindingsPerScan))
 	}
-	r.complete = r.stopped == "" && reader.tooLarge == 0 && reader.failed == 0
+	r.complete = r.stopped == "" && reader.tooLarge == 0 && reader.failed == 0 && !r.unfollowed
 	return r, nil
 }
 

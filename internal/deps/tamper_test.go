@@ -5,6 +5,7 @@ package deps
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -436,5 +437,51 @@ func TestDenyIsBroadAndAllowIsStrict(t *testing.T) {
 	}
 	if !allow.matches(&d, "https://github.com/evil/x") {
 		t.Error("the plain address is not allowed")
+	}
+}
+
+// A deny rule still sees the host of an address with a stray "%", and nothing
+// approves an address that cannot be read as a client reads it.
+func TestAddressesThatCannotBeRead(t *testing.T) {
+	deny := rule(1, ActionDeny, MatchURLPrefix, "https://evil.example/pkg")
+	for _, address := range []string{
+		"https://evil.example/pkg/x.tgz#%zz",
+		"https://evil.example/pkg/x.tgz?%zz",
+		"https://evil.example/pkg/%zz",
+	} {
+		d := registryDependency("x")
+		d.SourceType, d.SourceURL = SourceURL, sourceAddress(address)
+		if !deny.matches(&d, d.SourceURL) {
+			t.Errorf("%s not denied: %q", address, d.SourceURL)
+		}
+	}
+
+	allow := rule(2, ActionAllow, MatchPackageExact, "x")
+	p := &Policy{Now: time.Now(), Rules: []Rule{allow}, TrustedHosts: []string{"host.test"}}
+	for _, address := range []string{
+		"https://host.test/" + strings.Repeat("a/", maxAddress) + "%2F..%2F..%2Fother",
+		"ssh://host.test/good//../evil/x",
+		"git@host.test:good/../../evil/x.git",
+		"https:host.test/x",
+		"https://host.test:port/x",
+	} {
+		d := registryDependency("x")
+		d.SourceType, d.SourceURL = SourceURL, sourceAddress(address)
+		expect(t, d.SourceURL, p.Evaluate(d, 1), CategoryAmbiguousSource, High, 0)
+	}
+
+	if got := sourceAddress("ssh://git@github.com:owner/repo.git"); got != "ssh://github.com/owner/repo.git" {
+		t.Errorf("npm's form read as %q", got)
+	}
+}
+
+func TestIncludesBeyondTheLimitAreReported(t *testing.T) {
+	var content strings.Builder
+	for i := range maxFileIncludes + 1 {
+		fmt.Fprintf(&content, "-r extra-%d.txt\n", i)
+	}
+	result := parse(t, "requirements.txt", content.String())
+	if !result.IncludesCut || len(result.Includes) != maxFileIncludes || len(result.Problems) == 0 {
+		t.Errorf("cut %v, %d includes, problems %v", result.IncludesCut, len(result.Includes), result.Problems)
 	}
 }

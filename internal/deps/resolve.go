@@ -350,7 +350,7 @@ func mergeInto(d *Dependency, installed Dependency) bool {
 		if installed.SourceURL != "" {
 			configured := d.SourceURL
 			d.SourceURL = installed.SourceURL
-			if host := hostOf(configured); host != "" && host != hostOf(installed.SourceURL) {
+			if host := hostOf(configured); unreliable(configured) || (host != "" && host != hostOf(installed.SourceURL)) {
 				addSource(d, configured)
 			}
 		}

@@ -21,6 +21,9 @@ const (
 // Shown instead of an address that cannot be read and may hold a password.
 const unreadableAddress = "[unreadable address]"
 
+// Ends a value that was cut short.
+const cutMark = "…"
+
 // bounded cuts a value taken from a repository file, so that a crafted file
 // cannot fill the database.
 func bounded(s string, n int) string {
@@ -30,7 +33,14 @@ func bounded(s string, n int) string {
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
-	return s[:n] + "…"
+	return s[:n] + cutMark
+}
+
+// unreliable reports whether a kept address may differ from the one that is
+// fetched: it could not be read, or was too long to keep whole. No rule or
+// trusted host can approve it.
+func unreliable(address string) bool {
+	return address == unreadableAddress || strings.HasSuffix(address, cutMark)
 }
 
 // "user:password@host:path", which is not a URL.
@@ -51,7 +61,8 @@ func cleanSpec(s string) string {
 var scpAddress = regexp.MustCompile(`^[A-Za-z0-9._\-]+(?::[^/\s@]*)?@([A-Za-z0-9.\-]+):([^\s]*)$`)
 
 // sourceAddress is an address from a repository file as it may be stored and
-// shown: without user name, password, query and fragment.
+// shown: without user name, password, query and fragment. An address that
+// cannot be read the way a client would read it is not guessed at.
 func sourceAddress(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -71,18 +82,26 @@ func sourceAddress(raw string) string {
 		if j := strings.LastIndexByte(raw[:i], '+'); j >= 0 {
 			raw = raw[j+1:]
 		}
-	} else if m := scpAddress.FindStringSubmatch(raw); m != nil {
+	} else {
+		// To some clients "https:host/path" is a web address as well.
+		if lower := strings.ToLower(raw); strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
+			return unreadableAddress
+		}
+		m := scpAddress.FindStringSubmatch(raw)
+		if m == nil {
+			return cleanSpec(raw)
+		}
 		if strings.Contains(m[2], "@") {
 			return unreadableAddress // the path would hold part of a password
 		}
 		raw = "ssh://" + m[1] + "/" + strings.TrimPrefix(m[2], "/")
-	} else {
-		return cleanSpec(raw)
 	}
 
 	// The user and password are removed before parsing: a variable such as
 	// "${PASSWORD}" in them would make the whole address unreadable.
 	scheme, rest, _ := strings.Cut(raw, "://")
+	scheme = strings.ToLower(scheme)
+	web := scheme == "http" || scheme == "https"
 	end := strings.IndexAny(rest, "/?#")
 	if end < 0 {
 		end = len(rest)
@@ -93,36 +112,42 @@ func sourceAddress(raw string) string {
 		return unreadableAddress
 	}
 	authority = authority[strings.LastIndexByte(authority, '@')+1:]
+	// The query and fragment are not kept, so nothing in them decides whether
+	// the rest can be read.
+	if i := strings.IndexAny(tail, "?#"); i >= 0 {
+		tail = tail[:i]
+	}
 	// In the path of a web address, some clients read "\" as "/" and go to
 	// another folder or package than the address shows.
-	if web := strings.ToLower(scheme); web == "http" || web == "https" {
-		written := tail
-		if i := strings.IndexAny(tail, "?#"); i >= 0 {
-			written = tail[:i]
-		}
-		if strings.Contains(written, `\`) {
-			return unreadableAddress
-		}
+	if web && strings.Contains(tail, `\`) {
+		return unreadableAddress
 	}
 	// Another address inside the path must not carry a password either.
 	if i := strings.Index(tail, "://"); i >= 0 && strings.Contains(tail[i:], "@") {
 		return unreadableAddress
 	}
-
-	u, err := url.Parse(scheme + "://" + authority + tail)
-	if err != nil {
-		if strings.Contains(raw, "@") {
-			return unreadableAddress
+	// npm also takes "ssh://git@host:owner/repository".
+	if scheme == "ssh" && !strings.HasPrefix(authority, "[") {
+		if host, first, found := strings.Cut(authority, ":"); found && strings.Trim(first, "0123456789") != "" {
+			authority, tail = host, "/"+first+tail
 		}
-		return bounded(redact.Text(raw), maxAddress)
+	}
+
+	u, err := url.Parse(scheme + "://" + authority + escapeStrayPercents(tail))
+	if err != nil {
+		return unreadableAddress
 	}
 	u.User = nil
 	u.RawQuery = ""
 	u.ForceQuery = false
 	u.Fragment = ""
 	u.RawFragment = ""
-	u.Scheme = strings.ToLower(u.Scheme)
-	removeDotSegments(u)
+	if web {
+		removeDotSegments(u)
+	} else if hasDotSegment(strings.Split(u.Path, "/")) {
+		// Git and SSH servers resolve these in their own way, unlike web ones.
+		return unreadableAddress
+	}
 	if u.Host != "" {
 		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 		if strings.Contains(host, ":") {
@@ -134,6 +159,20 @@ func sourceAddress(raw string) string {
 		u.Host = host
 	}
 	return bounded(redact.Text(u.String()), maxAddress)
+}
+
+// escapeStrayPercents writes a "%" that starts no escape as "%25". A client
+// sends it as written, and parsing would otherwise fail on the whole address.
+func escapeStrayPercents(s string) string {
+	const hex = "0123456789abcdefABCDEF"
+	var b strings.Builder
+	for i := range len(s) {
+		b.WriteByte(s[i])
+		if s[i] == '%' && (i+2 >= len(s) || strings.IndexByte(hex, s[i+1]) < 0 || strings.IndexByte(hex, s[i+2]) < 0) {
+			b.WriteString("25")
+		}
+	}
+	return b.String()
 }
 
 // removeDotSegments resolves "." and ".." as clients do before they ask, so
@@ -179,7 +218,9 @@ func hasDotSegment(parts []string) bool {
 // such as that of an archive, into the address of the repository.
 func codeRepository(address string) (string, bool) {
 	u, err := url.Parse(address)
-	if err != nil {
+	// What was cut off could lead elsewhere, and a repository's address would
+	// no longer show that anything was.
+	if err != nil || unreliable(address) {
 		return "", false
 	}
 	host, parts := u.Hostname(), strings.Split(strings.Trim(u.Path, "/"), "/")

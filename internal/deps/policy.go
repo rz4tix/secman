@@ -127,7 +127,7 @@ func (r *Rule) Normalize(now time.Time) error {
 			!slices.Contains([]string{"http", "https", "ssh", "git"}, strings.ToLower(u.Scheme)) {
 			return errors.New("the value must be an address such as https://host/path, without user or query")
 		}
-		if r.Value = sourceAddress(r.Value); r.Value == unreadableAddress {
+		if r.Value = sourceAddress(r.Value); unreliable(r.Value) {
 			return errors.New("the address cannot be read")
 		}
 	case MatchGitOwner:
@@ -492,6 +492,9 @@ func (p *Policy) Evaluate(d Dependency, projectID int64) Verdict {
 	}
 	var verdict Verdict
 	switch {
+	case slices.ContainsFunc(sources(&d), unreliable):
+		verdict = Verdict{Severity: High, Category: CategoryAmbiguousSource,
+			Reason: "An address cannot be read reliably, so nothing can approve it"}
 	case rule != nil:
 		verdict = Verdict{Severity: Info, Category: CategoryApproved, Reason: "Approved by rule: " + rule.Reason, RuleID: rule.ID}
 	case d.SourceType != SourcePath && d.SourceType != SourceWorkspace &&

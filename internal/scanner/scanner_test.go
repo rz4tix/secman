@@ -225,6 +225,9 @@ func TestScanLimits(t *testing.T) {
 	if r.supersededDependencies("package.json") {
 		t.Error("what was not read again is removed")
 	}
+	if !r.unfollowed {
+		t.Error("what a file that was cut includes is not known to have been read")
+	}
 
 	// Vulnerabilities have their own limit: secrets cannot use it up.
 	r = newScanResult()

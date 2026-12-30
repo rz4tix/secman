@@ -275,6 +275,9 @@ func (p *parsing) pipOptions(line string, number int, scope string, constraint b
 	}
 }
 
+// How many other files one file may include.
+const maxFileIncludes = 50
+
 // include records a requirements or constraints file to be read as well. A
 // file named by an address is never fetched.
 func (p *parsing) include(value string, constraint bool) {
@@ -290,9 +293,12 @@ func (p *parsing) include(value string, constraint bool) {
 		p.problem("includes a file outside the repository")
 		return
 	}
-	if len(p.out.Includes) < 50 {
-		p.out.Includes = append(p.out.Includes, Include{Path: target, Constraint: constraint})
+	if len(p.out.Includes) >= maxFileIncludes {
+		p.out.IncludesCut = true
+		p.problem("includes more than %d files, the others are not read", maxFileIncludes)
+		return
 	}
+	p.out.Includes = append(p.out.Includes, Include{Path: target, Constraint: constraint})
 }
 
 func (p *parsing) pipIndex(value string, additional bool) {
