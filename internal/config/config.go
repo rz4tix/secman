@@ -67,6 +67,10 @@ type ScanConfig struct {
 	Incremental bool
 	Cache       bool
 	OSVEnabled  bool // send package names and versions to api.osv.dev
+	// ExternalLookups asks deps.dev and osv.dev whether public dependencies
+	// exist and are malicious. Off, nothing is sent to either, whatever
+	// OSVEnabled says.
+	ExternalLookups bool
 }
 
 // WebhookConfig holds webhook configuration.
@@ -147,6 +151,7 @@ func Load() (*Config, error) {
 	v.SetDefault("SCAN_INCREMENTAL", true)
 	v.SetDefault("SCAN_CACHE", true)
 	v.SetDefault("OSV_ENABLED", false)
+	v.SetDefault("EXTERNAL_LOOKUPS", true)
 
 	v.SetDefault("WEBHOOK_ENABLED", false)
 
@@ -212,12 +217,13 @@ func Load() (*Config, error) {
 			AllowLoopbackGitLab: v.GetBool("ALLOW_LOOPBACK_GITLAB"),
 		},
 		Scan: ScanConfig{
-			MaxWorkers:  v.GetInt("SCAN_MAX_WORKERS"),
-			Timeout:     scanTimeout,
-			MaxRepoSize: v.GetInt("SCAN_MAX_REPO_SIZE"),
-			Incremental: v.GetBool("SCAN_INCREMENTAL"),
-			Cache:       v.GetBool("SCAN_CACHE"),
-			OSVEnabled:  v.GetBool("OSV_ENABLED"),
+			MaxWorkers:      v.GetInt("SCAN_MAX_WORKERS"),
+			Timeout:         scanTimeout,
+			MaxRepoSize:     v.GetInt("SCAN_MAX_REPO_SIZE"),
+			Incremental:     v.GetBool("SCAN_INCREMENTAL"),
+			Cache:           v.GetBool("SCAN_CACHE"),
+			OSVEnabled:      v.GetBool("OSV_ENABLED"),
+			ExternalLookups: v.GetBool("EXTERNAL_LOOKUPS"),
 		},
 		Webhook: WebhookConfig{
 			Enabled: v.GetBool("WEBHOOK_ENABLED"),

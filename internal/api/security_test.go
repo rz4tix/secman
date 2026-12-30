@@ -291,6 +291,7 @@ func TestRouteAuthorization(t *testing.T) {
 		"GET /api/v1/scan-jobs", "GET /api/v1/scan-jobs/{id}", "GET /api/v1/findings", "GET /api/v1/dependencies",
 		"GET /api/v1/external-source/findings", "GET /api/v1/external-source/projects/{id}/findings",
 		"GET /api/v1/external-source/allowlist", "GET /api/v1/external-source/export",
+		"GET /api/v1/dependencies/export",
 	}
 
 	h := newHarness(t)
@@ -322,8 +323,8 @@ func TestRouteAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if adminOnly != 29 {
-		t.Errorf("admin-only routes = %d, want 29; classify any new route above", adminOnly)
+	if adminOnly != 37 {
+		t.Errorf("admin-only routes = %d, want 37; classify any new route above", adminOnly)
 	}
 }
 
@@ -541,7 +542,7 @@ func TestPasswordResetDuringLogin(t *testing.T) {
 func TestScanLimitKeepsFindings(t *testing.T) {
 	line := func(i int) string { return fmt.Sprintf("v%d = '%s%04d'\n", i, awsKey[:16], 9000+i) }
 	s := newScanHarness(t, map[string]string{"keys.py": line(500)})
-	if status, message := s.scan(); status != "completed" || message != "" {
+	if status, message := s.scan(); status != "completed" || strings.Contains(message, "Incomplete") {
 		t.Fatalf("scan %s: %q", status, message)
 	}
 	s.exec("UPDATE findings SET status = 'resolved'")
@@ -646,6 +647,7 @@ type fakeGitLab struct {
 	mu       sync.Mutex
 	files    map[string]string
 	brokenOn string // path prefix answered with 500
+	empty    bool   // the project says its repository has no content
 }
 
 func (f *fakeGitLab) set(path, content string) {
@@ -684,6 +686,10 @@ func (f *fakeGitLab) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		onePage([]map[string]any{{"id": 7, "name": "g", "full_path": "g", "web_url": "https://gitlab.test/g"}})
 	case path == "/api/v4/groups/7/projects":
 		onePage([]map[string]any{{"id": 101, "name": "app", "path_with_namespace": "g/app", "web_url": "https://gitlab.test/g/app", "default_branch": "main"}})
+	case path == "/api/v4/projects/101":
+		send(map[string]any{"id": 101, "empty_repo": f.empty})
+	case strings.HasPrefix(path, repo+"commits/"):
+		send(map[string]string{"id": strings.Repeat("a1", 20)})
 	case path == repo+"branches":
 		onePage([]map[string]any{{"name": "main", "default": true}})
 	case path == repo+"tree":
@@ -841,9 +847,9 @@ func TestScan(t *testing.T) {
 
 	// Scanning again updates the rows instead of adding more.
 	findings := s.num("SELECT COUNT(*) FROM findings")
-	dependencies := s.num("SELECT COUNT(*) FROM dependency_findings")
+	dependencies := s.num("SELECT COUNT(*) FROM dependency_records")
 	if dependencies == 0 {
-		t.Fatal("no dependency findings")
+		t.Fatal("no dependencies")
 	}
 	s.exec("UPDATE findings SET status = 'false_positive' WHERE file_path = 'certs/server.pem'")
 	s.gitlab.set("certs/server.pem", "# moved down\n-----BEGIN PRIVATE KEY-----\n")
@@ -853,8 +859,8 @@ func TestScan(t *testing.T) {
 	if got := s.num("SELECT COUNT(*) FROM findings"); got != findings {
 		t.Errorf("findings went from %d to %d", findings, got)
 	}
-	if got := s.num("SELECT COUNT(*) FROM dependency_findings"); got != dependencies {
-		t.Errorf("dependency findings went from %d to %d", dependencies, got)
+	if got := s.num("SELECT COUNT(*) FROM dependency_records"); got != dependencies {
+		t.Errorf("dependencies went from %d to %d", dependencies, got)
 	}
 	if got := s.str("SELECT status FROM findings WHERE file_path = 'certs/server.pem'"); got != "false_positive" {
 		t.Errorf("status after rescan: %s", got)

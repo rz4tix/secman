@@ -248,11 +248,14 @@ type AuditEntry struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// Room for a changed rule as it is and as it was, with their reasons.
+const maxDetail = 4096
+
 // Audit records who changed what.
 func (s *Store) Audit(userID int64, username, action, detail string) error {
 	_, err := s.db.Exec(s.db.Rebind(
 		"INSERT INTO policy_audit (user_id, username, action, detail, created_at) VALUES (?, ?, ?, ?, ?)"),
-		userID, username, action, bounded(cleanSpec(detail), 2*maxText), time.Now().UTC())
+		userID, username, action, bounded(withoutCredentials(detail), maxDetail), time.Now().UTC())
 	return err
 }
 

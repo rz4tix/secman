@@ -18,6 +18,7 @@ import (
 	"github.com/rz4tix/secman/internal/auth"
 	"github.com/rz4tix/secman/internal/config"
 	"github.com/rz4tix/secman/internal/database"
+	"github.com/rz4tix/secman/internal/deps"
 	"github.com/rz4tix/secman/internal/gitlab"
 	"github.com/rz4tix/secman/internal/scanner"
 )
@@ -70,8 +71,15 @@ func run() error {
 
 	repoScanner := scanner.New(db, nil, cfg.Scan.Timeout)
 	repoScanner.SetMaxRepoSize(cfg.Scan.MaxRepoSize)
-	if cfg.Scan.OSVEnabled {
-		repoScanner.EnableOSV()
+	if cfg.Scan.ExternalLookups {
+		log.Print("Names and versions of public dependencies are sent to api.deps.dev and api.osv.dev; " +
+			"set EXTERNAL_LOOKUPS=false to send nothing")
+		repoScanner.SetLookups(deps.NewClient())
+		if cfg.Scan.OSVEnabled {
+			repoScanner.EnableOSV()
+		}
+	} else if cfg.Scan.OSVEnabled {
+		log.Print("OSV_ENABLED has no effect while EXTERNAL_LOOKUPS is false")
 	}
 	worker := scanner.NewWorker(db, repoScanner)
 	worker.Start(scanPollInterval)

@@ -52,6 +52,7 @@ func NewRouter(db *database.DB, authService *auth.Service, cfg *config.Config) h
 	scanHandler := handlers.NewScanHandler(db, access)
 	userHandler := handlers.NewUserHandler(authService)
 	externalHandler := handlers.NewExternalSourceHandler(db, access)
+	policyHandler := handlers.NewPolicyHandler(db)
 
 	// Public routes (no access token required). Refresh and logout are
 	// authenticated by the refresh cookie.
@@ -84,6 +85,7 @@ func NewRouter(db *database.DB, authService *auth.Service, cfg *config.Config) h
 
 		r.Get("/api/v1/findings", scanHandler.ListFindings)
 		r.Get("/api/v1/dependencies", scanHandler.ListDependencies)
+		r.Get("/api/v1/dependencies/export", scanHandler.ExportDependencies)
 
 		r.Get("/api/v1/external-source/findings", externalHandler.ListFindings)
 		r.Get("/api/v1/external-source/projects/{id}/findings", externalHandler.ListProjectFindings)
@@ -129,6 +131,16 @@ func NewRouter(db *database.DB, authService *auth.Service, cfg *config.Config) h
 		r.Post("/api/v1/projects/{id}/llm-summary", llmProviderHandler.GenerateSummary)
 		r.Post("/api/v1/scan-jobs/{id}/cancel", scanHandler.CancelScanJob)
 		r.Post("/api/v1/scan-jobs/cancel-all", scanHandler.CancelAllScanJobs)
+
+		// The allow and deny policy for dependencies
+		r.Get("/api/v1/policy", policyHandler.Get)
+		r.Post("/api/v1/policy/rules", policyHandler.CreateRule)
+		r.Put("/api/v1/policy/rules/{id}", policyHandler.UpdateRule)
+		r.Delete("/api/v1/policy/rules/{id}", policyHandler.DeleteRule)
+		r.Post("/api/v1/policy/internal-packages", policyHandler.CreatePattern)
+		r.Delete("/api/v1/policy/internal-packages/{id}", policyHandler.DeletePattern)
+		r.Put("/api/v1/policy/mode", policyHandler.SetMode)
+		r.Get("/api/v1/policy/audit", policyHandler.Audit)
 
 		// What external source scans look for, and running one
 		r.Post("/api/v1/external-source/allowlist", externalHandler.CreateAllowlist)

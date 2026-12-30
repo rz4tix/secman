@@ -17,6 +17,7 @@ import (
 
 	"github.com/rz4tix/secman/internal/api/response"
 	"github.com/rz4tix/secman/internal/database"
+	"github.com/rz4tix/secman/internal/deps"
 	"github.com/rz4tix/secman/internal/models"
 )
 
@@ -25,11 +26,13 @@ import (
 type ExternalSourceHandler struct {
 	db     *database.DB
 	access *ProjectAccess
+	// A trusted host also counts as an approved source of dependencies.
+	policy *deps.Store
 }
 
 // NewExternalSourceHandler creates a new ExternalSourceHandler.
 func NewExternalSourceHandler(db *database.DB, access *ProjectAccess) *ExternalSourceHandler {
-	return &ExternalSourceHandler{db: db, access: access}
+	return &ExternalSourceHandler{db: db, access: access, policy: deps.NewStore(db)}
 }
 
 // ExternalSourceFindingWithProject adds what is needed to show and link a finding.
@@ -239,6 +242,9 @@ func (h *ExternalSourceHandler) CreateAllowlist(w http.ResponseWriter, r *http.R
 		response.WriteError(w, http.StatusInternalServerError, "failed to create allowlist entry")
 		return
 	}
+	if !applyPolicyChange(w, r, h.policy, "trusted_host.add", host) {
+		return
+	}
 
 	response.WriteJSON(w, http.StatusCreated, entry)
 }
@@ -250,14 +256,18 @@ func (h *ExternalSourceHandler) DeleteAllowlist(w http.ResponseWriter, r *http.R
 		response.WriteError(w, http.StatusBadRequest, "invalid allowlist id")
 		return
 	}
-	res, err := h.db.Exec(h.db.Rebind("DELETE FROM external_source_allowlist WHERE id = ?"), id)
+	var host string
+	err = h.db.QueryRow(h.db.Rebind("DELETE FROM external_source_allowlist WHERE id = ? RETURNING host"), id).Scan(&host)
+	if errors.Is(err, sql.ErrNoRows) {
+		response.WriteError(w, http.StatusNotFound, "allowlist entry not found")
+		return
+	}
 	if err != nil {
 		log.Printf("[ExtSource] Error deleting allowlist entry: %v", err)
 		response.WriteError(w, http.StatusInternalServerError, "failed to delete allowlist entry")
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		response.WriteError(w, http.StatusNotFound, "allowlist entry not found")
+	if !applyPolicyChange(w, r, h.policy, "trusted_host.delete", host) {
 		return
 	}
 	response.WriteJSON(w, http.StatusOK, map[string]string{"message": "allowlist entry deleted"})

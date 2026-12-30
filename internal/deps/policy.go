@@ -591,6 +591,8 @@ func (p *Policy) classify(d *Dependency, projectID int64) Verdict {
 		return verdict(Low, CategoryUnknown, "Not verified: "+d.Note)
 	case d.Lookup == LookupUnknown:
 		return verdict(Low, CategoryUnknown, "Could not be checked against the public package index")
+	case d.Lookup == "":
+		return verdict(Info, CategoryOfficial, "From the public registry; not checked against the package index")
 	}
 	return verdict(Info, CategoryOfficial, "From the public registry")
 }

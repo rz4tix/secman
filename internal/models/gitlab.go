@@ -98,6 +98,9 @@ type ScanJob struct {
 	CompletedAt  *time.Time `json:"completed_at,omitempty" db:"completed_at"`
 	ErrorMessage string     `json:"error_message,omitempty" db:"error_message"`
 	CreatedAt    time.Time  `json:"created_at" db:"created_at"`
+	// Outcome is what a finished scan could tell, and CommitSHA what it read.
+	Outcome   string `json:"outcome,omitempty" db:"outcome"`
+	CommitSHA string `json:"commit_sha,omitempty" db:"commit_sha"`
 }
 
 // Webhook represents a registered webhook endpoint.

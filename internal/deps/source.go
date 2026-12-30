@@ -77,14 +77,17 @@ var shortUserinfo = regexp.MustCompile(`((?i:https?):[/\\]*)[^/\s'"?#]+@`)
 var spilledPassword = regexp.MustCompile(`((?i:https?):[/\\]*|:[/\\]{2,})` +
 	`(?:[^/\\\s'"?#@:\[\]]*:[0-9]*[^0-9/\\?#\s'"@]|[^/\\\s'"?#@:\[\]]{2,}:[/?#])[^\s'"]*@`)
 
-// cleanSpec removes credentials from a value before it is kept.
+// cleanSpec removes credentials from a value before it is kept, and cuts it.
 func cleanSpec(s string) string {
+	return bounded(withoutCredentials(s), maxText)
+}
+
+func withoutCredentials(s string) string {
 	s = redact.Text(strings.TrimSpace(s))
 	s = anyUserinfo.ReplaceAllString(s, "${1}[redacted]@")
 	s = shortUserinfo.ReplaceAllString(s, "${1}[redacted]@")
 	s = spilledPassword.ReplaceAllString(s, "${1}[redacted]@")
-	s = scpPassword.ReplaceAllString(s, "${1}[redacted]@${2}")
-	return bounded(s, maxText)
+	return scpPassword.ReplaceAllString(s, "${1}[redacted]@${2}")
 }
 
 var scpAddress = regexp.MustCompile(`^[A-Za-z0-9._\-]+(?::[^/\s@]*)?@([A-Za-z0-9.\-]+):([^\s]*)$`)
