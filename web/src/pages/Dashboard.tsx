@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/client';
 import { useToast } from '../components/Toast';
+import { useAuth } from '../contexts/AuthContext';
 
 interface Stats {
   total_users: number;
@@ -27,6 +28,7 @@ export default function Dashboard() {
   const [syncing, setSyncing] = useState(false);
   const { addToast } = useToast();
   const navigate = useNavigate();
+  const isAdmin = useAuth().user?.role === 'admin';
 
   const loadStats = () => {
     api.get('/stats')
@@ -70,9 +72,11 @@ export default function Dashboard() {
           <p>Overview of your security scanning platform</p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn-secondary" onClick={syncProjects} disabled={syncing}>
-            {syncing ? '⟳ Syncing...' : '⟳ Sync Projects'}
-          </button>
+          {isAdmin && (
+            <button className="btn-secondary" onClick={syncProjects} disabled={syncing}>
+              {syncing ? '⟳ Syncing...' : '⟳ Sync Projects'}
+            </button>
+          )}
         </div>
       </div>
 

@@ -3,16 +3,46 @@ package database
 import (
 	"fmt"
 	"log"
+	"strings"
+
+	"github.com/rz4tix/secman/internal/redact"
 )
+
+type migration struct {
+	name string
+	sql  string
+	run  func(*DB) error // used when the change cannot be written as SQL
+}
+
+func (db *DB) appliedMigrations() (map[string]bool, error) {
+	create := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		name TEXT PRIMARY KEY,
+		applied_at %s NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`, timestampType(db.Type))
+	if _, err := db.Exec(create); err != nil {
+		return nil, err
+	}
+	rows, err := db.Query("SELECT name FROM schema_migrations")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	applied := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		applied[name] = true
+	}
+	return applied, rows.Err()
+}
 
 // RunMigrations executes database migrations to ensure the schema is up-to-date.
 func (db *DB) RunMigrations() error {
 	log.Println("[DB] Running migrations...")
 
-	migrations := []struct {
-		name string
-		sql  string
-	}{
+	migrations := []migration{
 		{
 			name: "001_create_users_table",
 			sql:  createUsersTable(db.Type),
@@ -81,16 +111,150 @@ func (db *DB) RunMigrations() error {
 			name: "017_add_verify_tls_to_llm_providers",
 			sql:  addVerifyTLSToLLMProviders(db.Type),
 		},
+		{
+			name: "018_add_sid_to_sessions",
+			sql:  addColumn(db.Type, "sessions", "sid TEXT NOT NULL DEFAULT ''"),
+		},
+		{
+			// Sessions written before 018 hold refresh tokens in plain text.
+			name: "019_revoke_old_sessions",
+			sql:  `DELETE FROM sessions`,
+		},
+		{
+			name: "020_create_user_projects_table",
+			sql:  createUserProjectsTable(db.Type),
+		},
+		{
+			name: "021_add_fingerprint_to_findings",
+			sql:  addColumn(db.Type, "findings", "fingerprint TEXT NOT NULL DEFAULT ''"),
+		},
+		{
+			name: "022_redact_stored_secrets",
+			run:  redactStoredSecrets,
+		},
+	}
+
+	applied, err := db.appliedMigrations()
+	if err != nil {
+		return fmt.Errorf("failed to read migration history: %w", err)
 	}
 
 	for _, m := range migrations {
-		if _, err := db.Exec(m.sql); err != nil {
+		if applied[m.name] {
+			continue
+		}
+		var err error
+		if m.run != nil {
+			err = m.run(db)
+		} else {
+			_, err = db.Exec(m.sql)
+		}
+		// SQLite databases created before migrations were recorded already
+		// have some of these columns.
+		if err != nil && !(db.Type == "sqlite" && strings.Contains(err.Error(), "duplicate column name")) {
 			return fmt.Errorf("migration %s failed: %w", m.name, err)
+		}
+		if _, err := db.Exec(db.Rebind("INSERT INTO schema_migrations (name) VALUES (?)"), m.name); err != nil {
+			return fmt.Errorf("failed to record migration %s: %w", m.name, err)
 		}
 		log.Printf("[DB] Migration applied: %s", m.name)
 	}
 
-	log.Println("[DB] All migrations applied successfully")
+	log.Println("[DB] Schema is up to date")
+	return nil
+}
+
+func addColumn(dbType, table, definition string) string {
+	if dbType == "postgres" {
+		return fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s", table, definition)
+	}
+	return fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", table, definition)
+}
+
+func createUserProjectsTable(dbType string) string {
+	id := "INTEGER"
+	if dbType == "postgres" {
+		id = "BIGINT"
+	}
+	return fmt.Sprintf(`
+		CREATE TABLE IF NOT EXISTS user_projects (
+			user_id %s NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			project_id %s NOT NULL REFERENCES gitlab_projects(id) ON DELETE CASCADE,
+			PRIMARY KEY (user_id, project_id)
+		)`, id, id)
+}
+
+// redactStoredSecrets removes secret values that earlier scans copied into the
+// database.
+func redactStoredSecrets(db *DB) error {
+	rows, err := db.Query("SELECT id, type, COALESCE(description, '') FROM findings")
+	if err != nil {
+		return err
+	}
+	changed := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var kind, description string
+		if err := rows.Scan(&id, &kind, &description); err != nil {
+			rows.Close()
+			return err
+		}
+		clean := description
+		if kind == "hardcoded_secret" {
+			clean = redact.SecretDescription(clean)
+		}
+		clean = redact.URLCredentials(clean)
+		if clean != description {
+			changed[id] = clean
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, description := range changed {
+		if _, err := db.Exec(db.Rebind("UPDATE findings SET description = ? WHERE id = ?"), description, id); err != nil {
+			return err
+		}
+	}
+
+	type dependency struct {
+		id                           int64
+		name, version, reason, match string
+	}
+	rows, err = db.Query(`SELECT id, dependency_name, COALESCE(version_specified, ''), risk_reason,
+		COALESCE(known_malicious_match, '') FROM dependency_findings`)
+	if err != nil {
+		return err
+	}
+	var dependencies []dependency
+	for rows.Next() {
+		var d dependency
+		if err := rows.Scan(&d.id, &d.name, &d.version, &d.reason, &d.match); err != nil {
+			rows.Close()
+			return err
+		}
+		clean := dependency{
+			id:      d.id,
+			name:    redact.URLCredentials(d.name),
+			version: redact.URLCredentials(d.version),
+			reason:  redact.URLCredentials(d.reason),
+			match:   redact.URLCredentials(d.match),
+		}
+		if clean != d {
+			dependencies = append(dependencies, clean)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, d := range dependencies {
+		if _, err := db.Exec(db.Rebind(`UPDATE dependency_findings SET dependency_name = ?, version_specified = ?,
+			risk_reason = ?, known_malicious_match = ? WHERE id = ?`), d.name, d.version, d.reason, d.match, d.id); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -179,7 +343,7 @@ func createRepositoriesTable(dbType string) string {
 		CREATE TABLE IF NOT EXISTS repositories (
 			id %s PRIMARY KEY,
 			project_id INTEGER NOT NULL UNIQUE REFERENCES gitlab_projects(id) ON DELETE CASCADE,
-			scan_status TEXT NOT NULL DEFAULT 'pending' CHECK(scan_status IN ('pending', 'scanning', 'completed', 'failed', 'skipped')),
+			scan_status TEXT NOT NULL DEFAULT 'pending' CHECK(scan_status IN ('pending', 'scanning', 'completed', 'failed', 'skipped', 'cancelled')),
 			last_scanned_at %s,
 			created_at %s NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at %s NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -242,7 +406,7 @@ func createScanJobsTable(dbType string) string {
 		CREATE TABLE IF NOT EXISTS scan_jobs (
 			id %s PRIMARY KEY,
 			project_id INTEGER NOT NULL REFERENCES gitlab_projects(id) ON DELETE CASCADE,
-			status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'scanning', 'completed', 'failed', 'skipped')),
+			status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'scanning', 'completed', 'failed', 'skipped', 'cancelled')),
 			started_at %s,
 			completed_at %s,
 			error_message TEXT DEFAULT '',

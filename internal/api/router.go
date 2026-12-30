@@ -1,130 +1,128 @@
 package api
 
 import (
-"net/http"
+	"net/http"
 
-"github.com/go-chi/chi/v5"
-chimw "github.com/go-chi/chi/v5/middleware"
-"github.com/go-chi/cors"
+	"github.com/go-chi/chi/v5"
+	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/go-chi/cors"
 
-"github.com/rz4tix/secman/internal/api/handlers"
-"github.com/rz4tix/secman/internal/api/middleware"
-"github.com/rz4tix/secman/internal/auth"
-"github.com/rz4tix/secman/internal/database"
-"github.com/rz4tix/secman/internal/scanner"
+	"github.com/rz4tix/secman/internal/api/handlers"
+	"github.com/rz4tix/secman/internal/api/middleware"
+	"github.com/rz4tix/secman/internal/auth"
+	"github.com/rz4tix/secman/internal/config"
+	"github.com/rz4tix/secman/internal/database"
 )
 
+// The largest request the API accepts.
+const maxRequestBody = 1 << 20
+
 // NewRouter creates and configures the Chi router with all routes and middleware.
-func NewRouter(db *database.DB, authService *auth.Service, jwtManager *auth.JWTManager,
-scanWorker *scanner.Worker, frontendURL string) http.Handler {
-r := chi.NewRouter()
+func NewRouter(db *database.DB, authService *auth.Service, cfg *config.Config) http.Handler {
+	r := chi.NewRouter()
 
-// Global middleware
-r.Use(chimw.RequestID)
-r.Use(chimw.RealIP)
-r.Use(middleware.LoggerMiddleware)
-r.Use(chimw.Recoverer)
-r.Use(chimw.Compress(5))
+	// Global middleware
+	r.Use(chimw.RequestID)
+	r.Use(middleware.RealIP(cfg.Security.TrustedProxies))
+	r.Use(middleware.LoggerMiddleware)
+	r.Use(chimw.Recoverer)
+	r.Use(middleware.LimitBody(maxRequestBody))
+	r.Use(chimw.Compress(5))
 
-// CORS configuration
-r.Use(cors.Handler(cors.Options{
-AllowedOrigins:   []string{frontendURL, "http://localhost:3000", "http://localhost:5173"},
-AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
-AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
-ExposedHeaders:   []string{"Link"},
-AllowCredentials: true,
-MaxAge:           300,
-}))
+	// CORS: only the configured frontend. With no origin listed the library
+	// would allow every origin, so it is left out entirely.
+	if cfg.API.FrontendURL != "" {
+		r.Use(cors.Handler(cors.Options{
+			AllowedOrigins:   []string{cfg.API.FrontendURL},
+			AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
+			AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-Requested-With"},
+			ExposedHeaders:   []string{"Link", "Retry-After"},
+			AllowCredentials: true,
+			MaxAge:           300,
+		}))
+	}
 
-// Initialize handlers
-healthHandler := handlers.NewHealthHandler()
-statsHandler := handlers.NewStatsHandler(db)
-authHandler := handlers.NewAuthHandler(authService)
-gitlabConnHandler := handlers.NewGitLabConnectionHandler(db)
-llmProviderHandler := handlers.NewLLMProviderHandler(db)
-scanHandler := handlers.NewScanHandler(db)
-    userHandler := handlers.NewUserHandler(authService)
+	// Initialize handlers
+	access := handlers.NewProjectAccess(db, cfg.Security.ProjectAccess)
+	healthHandler := handlers.NewHealthHandler()
+	statsHandler := handlers.NewStatsHandler(db, access)
+	authHandler := handlers.NewAuthHandler(authService, cfg.Security.CookieSecure, cfg.Auth.RefreshTokenTTL)
+	gitlabConnHandler := handlers.NewGitLabConnectionHandler(db)
+	llmProviderHandler := handlers.NewLLMProviderHandler(db)
+	scanHandler := handlers.NewScanHandler(db, access)
+	userHandler := handlers.NewUserHandler(authService)
 
-// Public routes (no auth required)
-r.Group(func(r chi.Router) {
-r.Get("/api/v1/health", healthHandler.ServeHTTP)
-})
+	// Public routes (no access token required). Refresh and logout are
+	// authenticated by the refresh cookie.
+	r.Group(func(r chi.Router) {
+		r.Get("/api/v1/health", healthHandler.ServeHTTP)
+		r.Post("/api/v1/auth/login", authHandler.Login)
+		r.Post("/api/v1/auth/refresh", authHandler.Refresh)
+		r.Post("/api/v1/auth/logout", authHandler.Logout)
+	})
 
-// Auth routes (no auth required)
-r.Group(func(r chi.Router) {
-r.Post("/api/v1/auth/register", authHandler.Register)
-r.Post("/api/v1/auth/login", authHandler.Login)
-r.Post("/api/v1/auth/refresh", authHandler.Refresh)
-})
+	// Routes for any signed-in user. Project data is limited to what the caller
+	// may see.
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.AuthMiddleware(authService))
 
-// Protected routes (auth required)
-r.Group(func(r chi.Router) {
-r.Use(middleware.AuthMiddleware(jwtManager))
+		r.Get("/api/v1/auth/me", authHandler.Me)
+		r.Put("/api/v1/auth/profile", authHandler.UpdateProfile)
+		r.Put("/api/v1/auth/change-password", authHandler.ChangePassword)
 
-r.Post("/api/v1/auth/logout", authHandler.Logout)
-r.Get("/api/v1/auth/me", authHandler.Me)
-r.Put("/api/v1/auth/profile", authHandler.UpdateProfile)
-r.Put("/api/v1/auth/change-password", authHandler.ChangePassword)
+		r.Get("/api/v1/stats", statsHandler.ServeHTTP)
 
-r.Get("/api/v1/stats", statsHandler.ServeHTTP)
-
-// GitLab connections (read-only for all authenticated users)
-r.Get("/api/v1/gitlab-connections", gitlabConnHandler.List)
-r.Get("/api/v1/gitlab-connections/{id}", gitlabConnHandler.Get)
-r.Post("/api/v1/gitlab-connections/test", gitlabConnHandler.Test)
-
-// LLM providers (read-only for all authenticated users)
-r.Get("/api/v1/llm-providers", llmProviderHandler.List)
-r.Get("/api/v1/llm-providers/{id}", llmProviderHandler.Get)
-
-// Projects & scanning
-r.Get("/api/v1/projects", scanHandler.ListProjects)
-r.Get("/api/v1/projects/{id}", scanHandler.GetProject)
-r.Get("/api/v1/projects/{id}/branches", scanHandler.ListProjectBranches)
-r.Get("/api/v1/projects/{id}/findings", scanHandler.ListProjectFindings)
-r.Post("/api/v1/projects/sync", scanHandler.SyncProjects)
-r.Post("/api/v1/projects/scan-all", scanHandler.ScanAll)
-r.Post("/api/v1/projects/{id}/scan", scanHandler.TriggerScan)
-
-r.Get("/api/v1/scan-jobs", scanHandler.ListScanJobs)
-r.Get("/api/v1/scan-jobs/{id}", scanHandler.GetScanJob)
-r.Post("/api/v1/scan-jobs/{id}/cancel", scanHandler.CancelScanJob)
-r.Post("/api/v1/scan-jobs/cancel-all", scanHandler.CancelAllScanJobs)
-
-// Findings
-r.Get("/api/v1/findings", scanHandler.ListFindings)
-
-		// Dependencies (supply chain security)
-		r.Get("/api/v1/dependencies", scanHandler.ListDependencies)
+		r.Get("/api/v1/projects", scanHandler.ListProjects)
+		r.Get("/api/v1/projects/{id}", scanHandler.GetProject)
+		r.Get("/api/v1/projects/{id}/branches", scanHandler.ListProjectBranches)
+		r.Get("/api/v1/projects/{id}/findings", scanHandler.ListProjectFindings)
 		r.Get("/api/v1/projects/{id}/dependencies", scanHandler.ListProjectDependencies)
 
-		// LLM-powered summary
+		r.Get("/api/v1/scan-jobs", scanHandler.ListScanJobs)
+		r.Get("/api/v1/scan-jobs/{id}", scanHandler.GetScanJob)
+
+		r.Get("/api/v1/findings", scanHandler.ListFindings)
+		r.Get("/api/v1/dependencies", scanHandler.ListDependencies)
+	})
+
+	// Admin-only routes
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.AuthMiddleware(authService))
+		r.Use(middleware.AdminMiddleware)
+
+		// User management
+		r.Get("/api/v1/admin/users", userHandler.List)
+		r.Get("/api/v1/admin/users/{id}", userHandler.Get)
+		r.Post("/api/v1/admin/users", userHandler.Create)
+		r.Put("/api/v1/admin/users/{id}", userHandler.Update)
+		r.Delete("/api/v1/admin/users/{id}", userHandler.Delete)
+		r.Post("/api/v1/admin/users/{id}/reset-password", userHandler.ResetPassword)
+		r.Get("/api/v1/admin/users/{id}/projects", access.UserProjects)
+		r.Put("/api/v1/admin/users/{id}/projects", access.SetUserProjects)
+
+		// GitLab connections
+		r.Get("/api/v1/gitlab-connections", gitlabConnHandler.List)
+		r.Get("/api/v1/gitlab-connections/{id}", gitlabConnHandler.Get)
+		r.Post("/api/v1/gitlab-connections", gitlabConnHandler.Create)
+		r.Put("/api/v1/gitlab-connections/{id}", gitlabConnHandler.Update)
+		r.Delete("/api/v1/gitlab-connections/{id}", gitlabConnHandler.Delete)
+		r.Post("/api/v1/gitlab-connections/test", gitlabConnHandler.Test)
+
+		// LLM providers
+		r.Get("/api/v1/llm-providers", llmProviderHandler.List)
+		r.Get("/api/v1/llm-providers/{id}", llmProviderHandler.Get)
+		r.Post("/api/v1/llm-providers", llmProviderHandler.Create)
+		r.Put("/api/v1/llm-providers/{id}", llmProviderHandler.Update)
+		r.Delete("/api/v1/llm-providers/{id}", llmProviderHandler.Delete)
+
+		// Actions that reach GitLab or an LLM, or change scan state
+		r.Post("/api/v1/projects/sync", scanHandler.SyncProjects)
+		r.Post("/api/v1/projects/scan-all", scanHandler.ScanAll)
+		r.Post("/api/v1/projects/{id}/scan", scanHandler.TriggerScan)
 		r.Post("/api/v1/projects/{id}/llm-summary", llmProviderHandler.GenerateSummary)
-})
+		r.Post("/api/v1/scan-jobs/{id}/cancel", scanHandler.CancelScanJob)
+		r.Post("/api/v1/scan-jobs/cancel-all", scanHandler.CancelAllScanJobs)
+	})
 
-// Admin-only routes
-r.Group(func(r chi.Router) {
-r.Use(middleware.AuthMiddleware(jwtManager))
-r.Use(middleware.AdminMiddleware)
-
-// User management
-r.Get("/api/v1/admin/users", userHandler.List)
-r.Get("/api/v1/admin/users/{id}", userHandler.Get)
-r.Post("/api/v1/admin/users", userHandler.Create)
-r.Put("/api/v1/admin/users/{id}", userHandler.Update)
-r.Delete("/api/v1/admin/users/{id}", userHandler.Delete)
-r.Post("/api/v1/admin/users/{id}/reset-password", userHandler.ResetPassword)
-
-// GitLab connections management (admin-only mutations)
-r.Post("/api/v1/gitlab-connections", gitlabConnHandler.Create)
-r.Put("/api/v1/gitlab-connections/{id}", gitlabConnHandler.Update)
-r.Delete("/api/v1/gitlab-connections/{id}", gitlabConnHandler.Delete)
-
-// LLM providers management (admin-only mutations)
-r.Post("/api/v1/llm-providers", llmProviderHandler.Create)
-r.Put("/api/v1/llm-providers/{id}", llmProviderHandler.Update)
-r.Delete("/api/v1/llm-providers/{id}", llmProviderHandler.Delete)
-})
-
-return r
+	return r
 }

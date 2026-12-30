@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import api from '../api/client';
 import { useToast } from '../components/Toast';
+import { useAuth } from '../contexts/AuthContext';
 import Pagination from '../components/Pagination';
 
 interface Project {
@@ -140,6 +141,7 @@ export default function ProjectDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { addToast } = useToast();
+  const isAdmin = useAuth().user?.role === 'admin';
 
   const [project, setProject] = useState<Project | null>(null);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
@@ -339,12 +341,16 @@ export default function ProjectDetail() {
               ↗ Open in GitLab
             </a>
           )}
-          <button className="btn-primary" onClick={triggerScan} disabled={scanning}>
-            {scanning ? '⟳ Scanning...' : '🔍 Scan All Branches'}
-          </button>
-          <button className="btn-secondary" onClick={generateSummary} disabled={summarizing}>
-            {summarizing ? '⟳ Summarizing...' : '🤖 LLM Summary'}
-          </button>
+          {isAdmin && (
+            <>
+              <button className="btn-primary" onClick={triggerScan} disabled={scanning}>
+                {scanning ? '⟳ Scanning...' : '🔍 Scan All Branches'}
+              </button>
+              <button className="btn-secondary" onClick={generateSummary} disabled={summarizing}>
+                {summarizing ? '⟳ Summarizing...' : '🤖 LLM Summary'}
+              </button>
+            </>
+          )}
           <button className="btn-secondary" onClick={loadProject}>↻ Refresh</button>
         </div>
       </div>
@@ -424,7 +430,9 @@ export default function ProjectDetail() {
             <div className="empty-state">
               <div className="empty-icon">🔍</div>
               <h3>No Findings Yet</h3>
-              <p>Click <strong>Scan All Branches</strong> to scan this project for vulnerabilities.</p>
+              <p>{isAdmin
+                ? <>Click <strong>Scan All Branches</strong> to scan this project for vulnerabilities.</>
+                : 'Findings appear here after an administrator scans this project.'}</p>
             </div>
           ) : (
             <>
@@ -624,11 +632,11 @@ export default function ProjectDetail() {
                         <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                           {j.completed_at ? new Date(j.completed_at).toLocaleString() : '—'}
                         </td>
-                        <td style={{ fontSize: 12, color: '#f87171', maxWidth: 250, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <td title={j.error_message} style={{ fontSize: 12, color: '#f87171', maxWidth: 250, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {j.error_message || '—'}
                         </td>
                         <td>
-                          {(j.status === 'pending' || j.status === 'scanning') && (
+                          {isAdmin && (j.status === 'pending' || j.status === 'scanning') && (
                             <button
                               className="btn-sm"
                               onClick={() => cancelScanJob(j.id)}

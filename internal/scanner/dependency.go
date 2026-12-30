@@ -4,7 +4,6 @@ import (
 "bufio"
 "encoding/json"
 "fmt"
-"log"
 "path/filepath"
 "strings"
 
@@ -490,8 +489,11 @@ rest = strings.TrimPrefix(line, "import ")
 if rest != line {
 parts := strings.Split(rest, ",")
 for _, p := range parts {
-pkgName := strings.Fields(strings.TrimSpace(p))[0]
-pkgName = strings.Split(pkgName, ".")[0]
+fields := strings.Fields(p)
+if len(fields) == 0 {
+continue
+}
+pkgName := strings.Split(fields[0], ".")[0]
 if pkgName != "" {
 f := ds.analyzeDependency(projectID, scanJobID, filePath, pkgName, "", ecosystem)
 for i := range f {
@@ -1053,40 +1055,4 @@ return models.DependencyRiskLow
 default:
 return models.DependencyRiskMedium
 }
-}
-
-// InsertDependencyFindings saves dependency findings to the database.
-func (ds *DependencyScanner) InsertDependencyFindings(findings []models.DependencyFinding) error {
-if len(findings) == 0 {
-return nil
-}
-for _, f := range findings {
-var err error
-if ds.db.Type == "postgres" {
-_, err = ds.db.Exec(
-`INSERT INTO dependency_findings 
-(project_id, scan_job_id, file_path, line_number, dependency_name, dependency_type, 
- version_specified, risk_level, risk_reason, is_malicious, known_malicious_match)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-ON CONFLICT DO NOTHING`,
-f.ProjectID, f.ScanJobID, f.FilePath, f.LineNumber, f.DependencyName,
-f.DependencyType, f.VersionSpecified, f.RiskLevel, f.RiskReason,
-f.IsMalicious, f.KnownMaliciousMatch,
-)
-} else {
-_, err = ds.db.Exec(
-`INSERT OR IGNORE INTO dependency_findings 
-(project_id, scan_job_id, file_path, line_number, dependency_name, dependency_type,
- version_specified, risk_level, risk_reason, is_malicious, known_malicious_match)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-f.ProjectID, f.ScanJobID, f.FilePath, f.LineNumber, f.DependencyName,
-f.DependencyType, f.VersionSpecified, f.RiskLevel, f.RiskReason,
-f.IsMalicious, f.KnownMaliciousMatch,
-)
-}
-if err != nil {
-log.Printf("[DependencyScanner] Error inserting dependency finding: %v", err)
-}
-}
-return nil
 }
