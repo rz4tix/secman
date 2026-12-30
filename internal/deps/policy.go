@@ -540,6 +540,8 @@ func (p *Policy) classify(d *Dependency, projectID int64) Verdict {
 		return verdict(Low, CategoryUnknown, "Not checked: the repository itself defines a package of this name")
 	case d.Lookup == LookupNotFound:
 		return verdict(High, CategoryNotFound, "Not found in the public package index")
+	case d.Lookup == LookupUnknown && d.Ecosystem == EcosystemComposer && d.Note != "":
+		return verdict(Low, CategoryUnknown, "Not verified: "+d.Note)
 	case d.Lookup == LookupUnknown:
 		return verdict(Low, CategoryUnknown, "Could not be checked against the public package index")
 	}

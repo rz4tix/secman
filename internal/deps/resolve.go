@@ -397,6 +397,9 @@ func mergeInto(d *Dependency, installed Dependency) bool {
 	}
 	if installed.Lookup != "" {
 		d.Lookup = installed.Lookup
+		if installed.Note != "" {
+			d.Note = installed.Note
+		}
 	}
 	return true
 }

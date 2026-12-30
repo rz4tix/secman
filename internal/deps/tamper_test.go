@@ -334,3 +334,61 @@ func TestMavenOwnName(t *testing.T) {
 	expect(t, "own module", (&Policy{Now: time.Now()}).Evaluate(d, 1), CategoryUnknown, Low, 0)
 	expect(t, "strict", (&Policy{Mode: ModeStrict, Now: time.Now()}).Evaluate(d, 1), CategoryNotAllowed, Medium, 0)
 }
+
+func TestAddressThatReadsAsAnother(t *testing.T) {
+	for _, address := range []string{
+		`https://registry.npmjs.org/good/-/..\..\evil/-/evil-1.0.0.tgz`,
+		`https://github.com/good/repo/archive/..\..\..\evil/repo/archive/v1.tar.gz`,
+	} {
+		if got := sourceAddress(address); got != unreadableAddress {
+			t.Errorf("%s shown as %s", address, got)
+		}
+		if repo, _, ok := archiveSource(address); ok {
+			t.Errorf("%s read as %s", address, repo)
+		}
+	}
+	// An escaped "/" is part of its segment, and ".." behind it resolves nothing.
+	if got := sourceAddress("https://host.test/evil%2F..%2F..%2Ftrusted/x"); !strings.Contains(got, "%2F..%2F") {
+		t.Errorf("escaped separators resolved: %s", got)
+	}
+	if repo, ok := codeRepository("https://api.github.com/repos/good%2F..%2Fevil/x/zipball/a"); ok {
+		t.Errorf("read as %s", repo)
+	}
+}
+
+func TestPlainHTTPStaysVisible(t *testing.T) {
+	for address, want := range map[string]string{
+		"http://github.com/symfony/console.git":            "http://github.com/symfony/console",
+		"http://api.github.com/repos/symfony/console/zip/a": "http://github.com/symfony/console",
+		"git://github.com/symfony/console":                  "git://github.com/symfony/console",
+		"https://github.com:8443/symfony/console":           "https://github.com:8443/symfony/console",
+		"ssh://github.com/symfony/console.git":              "https://github.com/symfony/console",
+	} {
+		if got, ok := codeRepository(address); !ok || got != want {
+			t.Errorf("%s: %s", address, got)
+		}
+	}
+	result := parse(t, "composer.lock", `{"packages":[{"name":"symfony/console","version":"3.5.0",
+		"source":{"type":"git","url":"https://github.com/symfony/console.git"},
+		"dist":{"type":"zip","url":"http://api.github.com/repos/symfony/console/zipball/abc"}}]}`)
+	d := find(t, result.Deps, "symfony/console")
+	if !slices.ContainsFunc(addresses([]Dependency{d}), insecureAddress) {
+		t.Errorf("the unprotected download is hidden: %+v", d)
+	}
+}
+
+func TestVendorAccountIsOnGitHub(t *testing.T) {
+	if !vendorsOwn("symfony/console", []string{"https://github.com/symfony/console"}) {
+		t.Error("the vendor's account on GitHub")
+	}
+	for _, list := range [][]string{
+		{"https://gitlab.com/symfony/console"},
+		{"https://bitbucket.org/symfony/console"},
+		{"https://github.com/symfony/console", "https://gitlab.com/symfony/console"},
+		nil,
+	} {
+		if vendorsOwn("symfony/console", list) {
+			t.Errorf("%v taken for the vendor's", list)
+		}
+	}
+}

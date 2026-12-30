@@ -478,16 +478,19 @@ func unlikePackagist(addresses []string) string {
 	return ""
 }
 
-// vendorsOwn reports whether every download is from the account that has the
-// name of the package's vendor, which nobody else can publish to.
+// vendorsOwn reports whether every download is from the GitHub account that has
+// the name of the package's vendor. That is a sign, not proof, that the
+// repository is the vendor's. An account of this name on another host may be
+// anybody's.
 func vendorsOwn(name string, addresses []string) bool {
 	vendor, _, _ := strings.Cut(strings.ToLower(name), "/")
 	for _, address := range addresses {
-		if parts := strings.Split(repository(address), "/"); len(parts) < 3 || parts[1] != vendor {
+		parts := strings.Split(repository(address), "/")
+		if len(parts) < 3 || parts[0] != "github.com" || parts[1] != vendor {
 			return false
 		}
 	}
-	return true
+	return len(addresses) > 0
 }
 
 func parseComposerLock(p *parsing) {
@@ -526,6 +529,7 @@ func parseComposerLock(p *parsing) {
 					// account belongs to this package.
 					if !vendorsOwn(d.Name, downloads) {
 						d.Lookup = LookupUnknown
+						d.Note = "composer.lock cannot show that this repository belongs to the package"
 					}
 				}
 			case notify != "":
@@ -533,9 +537,10 @@ func parseComposerLock(p *parsing) {
 				d.ExtraSources = downloads
 			case pkg.Source.Type == "git":
 				setGit(&d, sourceAddress(pkg.Source.URL), bounded(cleanSpec(pkg.Source.Reference), 128))
+				// The same repository fetched without protection is listed too.
 				for _, address := range downloads {
-					if repository(address) != repository(d.SourceURL) {
-						d.ExtraSources = append(d.ExtraSources, address)
+					if repository(address) != repository(d.SourceURL) || insecureAddress(address) {
+						addSource(&d, address)
 					}
 				}
 			case pkg.Dist.URL != "":

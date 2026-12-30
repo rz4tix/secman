@@ -93,6 +93,17 @@ func sourceAddress(raw string) string {
 		return unreadableAddress
 	}
 	authority = authority[strings.LastIndexByte(authority, '@')+1:]
+	// In the path of a web address, some clients read "\" as "/" and go to
+	// another folder or package than the address shows.
+	if web := strings.ToLower(scheme); web == "http" || web == "https" {
+		written := tail
+		if i := strings.IndexAny(tail, "?#"); i >= 0 {
+			written = tail[:i]
+		}
+		if strings.Contains(written, `\`) {
+			return unreadableAddress
+		}
+	}
 	// Another address inside the path must not carry a password either.
 	if i := strings.Index(tail, "://"); i >= 0 && strings.Contains(tail[i:], "@") {
 		return unreadableAddress
@@ -126,12 +137,29 @@ func sourceAddress(raw string) string {
 }
 
 // removeDotSegments resolves "." and ".." as clients do before they ask, so
-// that an address cannot read as one thing and fetch another.
+// that an address cannot read as one thing and fetch another. It works on the
+// path as written: to a client, an escaped "/" does not separate segments.
 func removeDotSegments(u *url.URL) {
-	dots := func(segment string) bool { return segment == "." || segment == ".." }
-	if slices.ContainsFunc(strings.Split(u.Path, "/"), dots) {
-		u.Path, u.RawPath = path.Clean("/"+u.Path), ""
+	segments := strings.Split(u.EscapedPath(), "/")
+	dots := false
+	for i, segment := range segments {
+		if s := strings.ReplaceAll(strings.ToLower(segment), "%2e", "."); s == "." || s == ".." {
+			segments[i], dots = s, true
+		}
 	}
+	if !dots {
+		return
+	}
+	cleaned := path.Clean("/" + strings.Join(segments, "/"))
+	if decoded, err := url.PathUnescape(cleaned); err == nil {
+		u.Path, u.RawPath = decoded, cleaned
+	}
+}
+
+// hasDotSegment reports whether dot segments are left in decoded path parts,
+// which happens when an escaped "/" hid them.
+func hasDotSegment(parts []string) bool {
+	return slices.Contains(parts, ".") || slices.Contains(parts, "..")
 }
 
 // codeRepository turns an address that a code host serves a repository from,
@@ -142,6 +170,9 @@ func codeRepository(address string) (string, bool) {
 		return "", false
 	}
 	host, parts := u.Hostname(), strings.Split(strings.Trim(u.Path, "/"), "/")
+	if hasDotSegment(parts) {
+		return "", false
+	}
 	switch host {
 	case "api.github.com":
 		if len(parts) < 3 || parts[0] != "repos" {
@@ -170,7 +201,16 @@ func codeRepository(address string) (string, bool) {
 	default:
 		return "", false
 	}
-	return "https://" + host + "/" + strings.TrimSuffix(strings.Join(parts, "/"), ".git"), true
+	// Fetching without protection, and a port that is not the usual one, stay
+	// visible.
+	scheme := "https"
+	if insecureAddress(address) {
+		scheme = u.Scheme
+	}
+	if _, port, found := strings.Cut(hostPort(u), ":"); found {
+		host += ":" + port
+	}
+	return scheme + "://" + host + "/" + strings.TrimSuffix(strings.Join(parts, "/"), ".git"), true
 }
 
 // hostOf returns the host of an address, or "" when it has none. The host is
@@ -318,6 +358,10 @@ func archiveSource(address string) (repository, ref string, ok bool) {
 	removeDotSegments(u)
 	host := strings.ToLower(u.Hostname())
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	// An address that may lead somewhere else is not read as a repository.
+	if hasDotSegment(parts) || strings.Contains(u.Path, `\`) {
+		return "", "", false
+	}
 	switch {
 	case host == "codeload.github.com" && len(parts) >= 4:
 		return u.Scheme + "://github.com/" + parts[0] + "/" + parts[1], trimArchiveExtension(parts[len(parts)-1]), true
