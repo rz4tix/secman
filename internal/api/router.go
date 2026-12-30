@@ -45,6 +45,8 @@ llmProviderHandler := handlers.NewLLMProviderHandler(db)
 scanHandler := handlers.NewScanHandler(db)
     userHandler := handlers.NewUserHandler(authService)
 
+	extSourceHandler := handlers.NewExternalSourceHandler(db)
+
 // Public routes (no auth required)
 r.Group(func(r chi.Router) {
 r.Get("/api/v1/health", healthHandler.ServeHTTP)
@@ -101,6 +103,16 @@ r.Get("/api/v1/findings", scanHandler.ListFindings)
 		// LLM-powered summary
 		r.Post("/api/v1/projects/{id}/llm-summary", llmProviderHandler.GenerateSummary)
 })
+
+		// External source findings
+		r.Get("/api/v1/external-source/findings", extSourceHandler.ListFindings)
+		r.Get("/api/v1/external-source/projects/{id}/findings", extSourceHandler.ListProjectFindings)
+		r.Get("/api/v1/external-source/allowlist", extSourceHandler.ListAllowlist)
+		r.Post("/api/v1/external-source/allowlist", extSourceHandler.CreateAllowlist)
+		r.Delete("/api/v1/external-source/allowlist/{id}", extSourceHandler.DeleteAllowlist)
+		r.Get("/api/v1/external-source/export", extSourceHandler.ExportCSV)
+		r.Post("/api/v1/external-source/projects/{id}/scan", extSourceHandler.TriggerExternalSourceScan)
+
 
 // Admin-only routes
 r.Group(func(r chi.Router) {
