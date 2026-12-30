@@ -643,7 +643,8 @@ return nil
 func (ds *DependencyScanner) analyzeDependency(projectID, scanJobID int64, filePath, name, version, ecosystem string) []models.DependencyFinding {
 var findings []models.DependencyFinding
 
-cleanName := strings.TrimSpace(name)
+cleanName := boundedText(strings.TrimSpace(name))
+version = boundedText(version)
 if cleanName == "" {
 return nil
 }
@@ -860,6 +861,12 @@ n2 := strings.ToLower(popular)
 
 if n1 == n2 {
 return false // exact match is not squating
+}
+
+// Every rule below needs the lengths to be within 2 of each other. Stopping here
+// also avoids the memory the edit distance would take for a long name.
+if len(n1) > len(n2)+2 || len(n2) > len(n1)+2 {
+return false
 }
 
 // Levenshtein distance ≤ 2 counts as typosquatting

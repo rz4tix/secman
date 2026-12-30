@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/rz4tix/secman/internal/redact"
 )
 
 // packageRef is a dependency declared by a manifest file.
@@ -102,12 +104,31 @@ func splitLines(content []byte) []string {
 	return strings.Split(string(content), "\n")
 }
 
+// Package names and versions come from repository files. Real ones are far
+// shorter than this.
+const maxDependencyText = 512
+
+// boundedText cuts such a value to a length worth analysing and storing. It
+// returns a copy, so that a result does not keep the whole file in memory.
+func boundedText(s string) string {
+	if len(s) > maxDependencyText {
+		// Redacted first: a URL that is cut may no longer be seen to hold a password.
+		s = redact.Text(s)
+		s = strings.ToValidUTF8(s[:min(len(s), maxDependencyText)], "")
+	}
+	return strings.Clone(s)
+}
+
 // extractPackages reads the dependencies declared by a manifest file.
 func extractPackages(filePath string, content []byte) []packageRef {
 	var out []packageRef
 	add := func(ecosystem, name, declared string) {
-		if version, ok := cleanVersion(declared); ok && name != "" {
-			out = append(out, packageRef{ecosystem, name, version, declared, filePath})
+		if name == "" || len(name) > maxDependencyText {
+			return // cut short it would be the name of something else
+		}
+		declared = boundedText(declared)
+		if version, ok := cleanVersion(declared); ok {
+			out = append(out, packageRef{ecosystem, strings.Clone(name), version, declared, filePath})
 		}
 	}
 	lines := func(visit func(line string)) {

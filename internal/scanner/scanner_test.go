@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -244,5 +245,44 @@ func TestScanLimits(t *testing.T) {
 	s.addVulnerabilities(context.Background(), r)
 	if len(r.findings) != maxFindingsPerScan || !r.keepVulnerabilities || len(r.notes) != 1 {
 		t.Errorf("findings %d, keep %v, notes %v", len(r.findings), r.keepVulnerabilities, r.notes)
+	}
+}
+
+// A huge name in a repository file must not take memory far beyond its size.
+func TestLongNames(t *testing.T) {
+	long := strings.Repeat("x", 1<<20)
+	deps := NewDependencyScanner(nil)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	found := deps.ScanFile(1, 1, "requirements.txt", []byte("x-utils"+long+"==1.0\n"))
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 64<<20 {
+		t.Errorf("a 1 MB name took %d MB to analyse", used>>20)
+	}
+	if len(found) != 1 || len(found[0].DependencyName) > maxDependencyText {
+		t.Errorf("findings for a long name: %d", len(found))
+	}
+
+	// Cutting a URL must not leave part of its password unmasked.
+	secret := strings.Repeat("s", 2*maxDependencyText)
+	found = deps.ScanFile(1, 1, "package.json",
+		[]byte(`{"dependencies":{"a":"git+https://bot:`+secret+`@host.test/r.git"}}`))
+	if len(found) == 0 {
+		t.Fatal("no finding for a dependency from a URL")
+	}
+	for _, f := range found {
+		if strings.Contains(f.VersionSpecified, "ssss") {
+			t.Errorf("part of a password is kept: %s", f.VersionSpecified)
+		}
+	}
+
+	// A long name is not looked up, and does not hide the packages after it.
+	if got := extractPackages("requirements.txt", []byte(long+"==1.0\nrequests==2.28.1\n")); len(got) != 1 {
+		t.Errorf("packages: %d", len(got))
+	}
+	got := extractPackages("requirements.txt", []byte("requests==2.28.1"+long+"\n"))
+	if len(got) != 1 || len(got[0].Version) > maxDependencyText || len(got[0].Declared) > maxDependencyText {
+		t.Errorf("a long version is not cut")
 	}
 }
