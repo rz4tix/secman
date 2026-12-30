@@ -25,7 +25,7 @@ var (
 		`maker\.ifttt\.com(?::\d+)?/trigger/[^/\s'"]+/with/key/))` +
 		`[^\s'"?#]+`)
 	// Tokens that are recognisable wherever they appear.
-	knownToken = regexp.MustCompile(`\b(AKIA[0-9A-Z]{16}\b|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|gl(?:pat|ptt)-[A-Za-z0-9_\-]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,})`)
+	knownToken = regexp.MustCompile(`\b(AKIA[0-9A-Z]{16}\b|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|gl(?:pat|ptt)-[A-Za-z0-9_\-]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|bot\d{6,}:[A-Za-z0-9_\-]{30,})`)
 )
 
 // Text removes the secrets that can be recognised in free text: the user and

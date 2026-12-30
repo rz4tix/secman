@@ -185,6 +185,18 @@ func TestExternalSources(t *testing.T) {
 	}
 }
 
+func TestNoSecretInAnyField(t *testing.T) {
+	// A Telegram address keeps its token where an account name usually is.
+	e := &externalScan{file: "Dockerfile"}
+	e.parse([]byte("RUN curl https://api.telegram.org/bot1:s3cret/sendMessage\n"))
+	if len(e.found) != 1 {
+		t.Fatalf("got %d sources, want 1", len(e.found))
+	}
+	if got := fmt.Sprintf("%+v", e.found[0]); strings.Contains(got, "s3cret") {
+		t.Errorf("the token is stored: %s", got)
+	}
+}
+
 func TestLargeManifest(t *testing.T) {
 	const packages = maxFindingsPerScan + 100
 	var manifest strings.Builder

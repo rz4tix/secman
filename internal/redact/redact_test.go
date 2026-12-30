@@ -17,6 +17,8 @@ func TestText(t *testing.T) {
 		"pkg-" + token:                                "pkg-glpat-…[redacted]",
 		"ghp_" + strings.Repeat("a1", 18):             "ghp_…[redacted]",
 		"Secret AKIA…[redacted] in AKIAvalanche.json": "Secret AKIA…[redacted] in AKIAvalanche.json",
+		// A Telegram token is recognised outside its address too.
+		"send as bot" + "123456:" + strings.Repeat("a", 35): "send as [redacted]",
 		// Webhook addresses, with made-up keys too short to be taken for real ones.
 		"curl https://hooks.slack.com/services/T0/B0/xyz":                "curl https://hooks.slack.com/services/[redacted]",
 		"https://discord.com/api/webhooks/1/abc?wait=true":               "https://discord.com/api/webhooks/[redacted]?wait=[redacted]",

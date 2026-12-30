@@ -167,14 +167,20 @@ func (e *externalScan) report(line int, source, owner, sourceType, risk, reason 
 	if host := extractDomain(source); risk == "medium" && (host == "github.com" || host == "gitlab.com") {
 		risk, reason = "high", "[External Public VCS] "+reason
 	}
-	// Addresses and reasons can carry credentials, which are not stored.
+	// Addresses and reasons can carry credentials, which are not stored. The owner
+	// is taken from the address: if redaction removed it there, it was part of a
+	// secret, as a Telegram bot token is.
+	safe := redact.Text(source)
+	if !strings.Contains(strings.ToLower(safe), strings.ToLower(owner)) {
+		owner = ""
+	}
 	e.found = append(e.found, models.ExternalSourceFinding{
 		ProjectID:  e.projectID,
 		ScanJobID:  e.jobID,
 		Branch:     e.branch,
 		FilePath:   e.file,
 		LineNumber: line,
-		SourceURL:  boundedText(redact.Text(source)),
+		SourceURL:  boundedText(safe),
 		Owner:      boundedText(redact.Text(owner)),
 		SourceType: sourceType,
 		RiskLevel:  risk,
