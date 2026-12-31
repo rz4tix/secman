@@ -61,10 +61,13 @@ function parseSource(address: string) {
   }
 }
 
+// Hosts of source repositories, on which the server applies an owner rule to
+// every kind of source.
+const CODE_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.org'];
+
 /**
- * What a rule about a finding could match. The first is the one offered: to
- * deny, the package; to allow, the address it came from, so that approving
- * one source does not approve the same name from any other.
+ * What a rule about a finding could match: to deny, the package comes first;
+ * to allow, the address it came from.
  */
 export function choicesFor(d: Dependency, action: 'allow' | 'deny'): RuleChoice[] {
   // Only an exception for the advisory and the version lets a malicious package through.
@@ -85,12 +88,28 @@ export function choicesFor(d: Dependency, action: 'allow' | 'deny'): RuleChoice[
   const bySource: RuleChoice[] = [];
   const source = parseSource(d.source_url);
   if (source) {
-    const any = { ecosystem: '', version: '' };
-    bySource.push({ ...any, label: 'This address and what is below it', match_type: 'url_prefix', value: d.source_url });
-    if (source.owner) {
+    // An approval stays within the ecosystem of the finding; a denial does not.
+    const any = { ecosystem: action === 'allow' ? d.ecosystem : '', version: '' };
+    const below = d.source_type === 'registry' ? 'Every package at or below this address' : 'This address and what is below it';
+    bySource.push({ ...any, label: below, match_type: 'url_prefix', value: d.source_url });
+    // The server ignores an owner rule for a package from a private registry.
+    const owned = d.source_type === 'git' || d.source_type === 'url' || d.ecosystem === 'go' ||
+      CODE_HOSTS.includes(source.host.toLowerCase());
+    if (source.owner && owned) {
       bySource.push({ ...any, label: `Every repository of ${source.owner} on ${source.host}`, match_type: 'git_owner', value: `${source.host}/${source.owner}` });
     }
     bySource.push({ ...any, label: `Everything from the host ${source.host}`, match_type: 'registry_host', value: source.host });
   }
   return action === 'allow' ? [...bySource, ...byPackage] : [...byPackage, ...bySource];
+}
+
+/**
+ * The choice to fill in, or undefined when the admin has to pick. Approving a
+ * registry package means either its name from any source or everything at an
+ * address, and neither should happen unread. A git or download address stands
+ * for one dependency, so it is filled in.
+ */
+export function presetChoice(d: Dependency, action: 'allow' | 'deny', choices: RuleChoice[]) {
+  const oneThing = (d.source_type === 'git' || d.source_type === 'url') && choices[0]?.match_type === 'url_prefix';
+  return action === 'deny' || d.category === 'malicious' || oneThing ? choices[0] : undefined;
 }
