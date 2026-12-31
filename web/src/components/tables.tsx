@@ -6,7 +6,7 @@ import { useAuth } from '../contexts/AuthContext';
 import {
   CATEGORIES, DEPENDENCY_SOURCES, ECOSYSTEMS, FINDING_TYPES, SOURCE_TYPES, formatDate, labelOf,
 } from '../lib/format';
-import { allowBlocked, choicesFor, newRule } from '../lib/rules';
+import { allowBlocked, choicesFor, newRule, presetChoice } from '../lib/rules';
 import type { Dependency, ExternalSource, Finding } from '../lib/types';
 import RuleDialog from './RuleDialog';
 import { useToast } from './Toast';
@@ -86,6 +86,7 @@ export function DependencyTable({ dependencies, showProject, onChanged }: {
   const { addToast } = useToast();
   const [ruling, setRuling] = useState<{ finding: Dependency; action: 'allow' | 'deny' } | null>(null);
   const choices = ruling ? choicesFor(ruling.finding, ruling.action) : [];
+  const preset = ruling ? presetChoice(ruling.finding, ruling.action, choices) : undefined;
 
   return (
     <div className="table-container">
@@ -172,10 +173,10 @@ export function DependencyTable({ dependencies, showProject, onChanged }: {
             ...newRule,
             action: ruling.action,
             project_id: ruling.finding.project_id,
-            ecosystem: choices[0].ecosystem,
-            match_type: choices[0].match_type,
-            value: choices[0].value,
-            version: choices[0].version,
+            ...(preset && {
+              ecosystem: preset.ecosystem, match_type: preset.match_type,
+              value: preset.value, version: preset.version,
+            }),
           }}
           choices={choices}
           projects={[{ id: ruling.finding.project_id, name: `Only ${ruling.finding.project_name}` }]}

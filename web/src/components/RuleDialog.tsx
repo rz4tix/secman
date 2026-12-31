@@ -36,12 +36,14 @@ export default function RuleDialog({ title, initial, ruleID, projects, choices, 
   onSaved: () => void;
 }) {
   const [draft, setDraft] = useState(initial);
-  const [choice, setChoice] = useState(0);
+  // -1 until the admin picks, when nothing was filled in.
+  const [choice, setChoice] = useState(initial.value ? 0 : -1);
   const [expires, setExpires] = useState(() => localTime(initial.expires_at));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const expiry = useRef<HTMLInputElement>(null);
   const change = (part: Partial<RuleDraft>) => setDraft((previous) => ({ ...previous, ...part }));
+  const unpicked = choices !== undefined && choice < 0;
 
   const choose = (index: number) => {
     const { ecosystem, match_type, value, version } = choices![index];
@@ -50,6 +52,10 @@ export default function RuleDialog({ title, initial, ruleID, projects, choices, 
   };
 
   const save = async () => {
+    if (unpicked) {
+      setError('Choose what the rule covers');
+      return;
+    }
     if (!draft.value.trim() || !draft.reason.trim()) {
       setError('Enter what the rule matches and why');
       return;
@@ -79,6 +85,7 @@ export default function RuleDialog({ title, initial, ruleID, projects, choices, 
         <div className="field">
           <label htmlFor="rule-choice">What it covers</label>
           <select id="rule-choice" value={choice} onChange={(e) => choose(Number(e.target.value))}>
+            {!initial.value && <option value={-1} disabled>Choose one</option>}
             {choices.map((c, index) => <option key={c.label} value={index}>{c.label}</option>)}
           </select>
         </div>
@@ -103,8 +110,9 @@ export default function RuleDialog({ title, initial, ruleID, projects, choices, 
 
       <div className="field">
         <label htmlFor="rule-value">Value</label>
-        <input id="rule-value" value={draft.value} onChange={(e) => change({ value: e.target.value })} />
-        <span className="field-help">{HINTS[draft.match_type]}</span>
+        <input id="rule-value" value={draft.value} disabled={unpicked}
+          onChange={(e) => change({ value: e.target.value })} />
+        {!unpicked && <span className="field-help">{HINTS[draft.match_type]}</span>}
       </div>
       <div className="field-row">
         <div className="field">
